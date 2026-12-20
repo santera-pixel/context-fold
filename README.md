@@ -58,7 +58,8 @@ model reads right after a refused command:
    refusal text *is* the directive: the exact `fh-fold apply <<'FOLDDIGEST' … FOLDDIGEST` command to send next.
 2. The model's next call is that command with a 300–900 word digest of the finished turns it chooses to write.
 3. `fh-fold` writes `folds/B0001.md` (line-numbered archive of the folded items), replaces them in the transcript
-   with `[fold block B0001]` + the digest, and prints a receipt with the new context size.
+   with `[fold block B0001]` + the digest + a deterministic **fold index** it writes itself (below), and prints a
+   receipt with the new context size.
 4. FreeHand adopts the edit and the model re-runs the command it was blocked on.
 
 Turns that never touch bash are covered by the `post_turn` / `on_session_start` notice, which is appended as the
@@ -67,6 +68,27 @@ last transcript item so the model sees it before its next request.
 When the digest stack itself grows past `merge_hint_tokens`, the gate asks for a tier-2 merge
 (`fh-fold merge B0001-B0002` → `M0001`): a digest of digests. Merging rewrites the stack, so it costs one cache
 re-read from the merge point; the thresholds keep that rare (about one merge per ten folds at defaults).
+
+## The fold index — what the digest cannot lose
+
+The digest is the model's own prose; the index underneath it is written by `fh-fold` from rules, so a vague or
+rushed digest cannot take these away from the next turn:
+
+- **user requests in the span, verbatim** (shortened to 180 chars, up to 12, then "… N more in the archive")
+- tool call counts by name, and the **bash commands** it ran (first line, up to 90 chars, with repeats counted)
+- **paths mentioned** in assistant text and tool results (Windows and POSIX paths; URLs excluded)
+- **tool results reporting errors** (the last error-looking line of each, e.g. `ValueError: bad value`, up to 5)
+
+It is appended inside the block, after the model's digest, under the line
+`— fold index (written by fh-fold, not by the model) —`. A merge keeps the same idea: its index lists each merged
+block's header (span, tokens, date, archive), so the provenance of an `M0001` stays readable. Every digest that
+precedes a fold still defers to the archive for exact text: `grep -n` / `sed -n` on `folds/*.md`.
+
+Set `auto_index: false` to turn it off; folds then carry only the model's digest, as before.
+
+`fh-fold status` also reports the last fold's cache line (the fold call's hit vs its baseline, extra miss and cost,
+and how many calls it took to recover) and the context window when the session config declares one — the same
+telemetry the Fold panel draws.
 
 ## Replacing compaction
 
@@ -141,6 +163,7 @@ Defaults ← `$FOLD_CONFIG` ← add-on `config.json` ← `<session>/folds/config
 | `digest_target_words` | `[300, 900]` | the size the directive asks the model for |
 | `gate_max_blocks` | `6` | safety valve: after this many consecutive refusals without a fold, let commands through again (`gate_bypass`) |
 | `compact_veto_max` | `3` | consecutive compaction vetoes without a fold before FreeHand's compaction is allowed to run |
+| `auto_index` | `true` | append the deterministic fold index (requests, commands, paths, tool errors) under every digest |
 
 ## CLI
 
@@ -240,7 +263,7 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 | `foldweb.py` | Fold telemetry: journal `model_call` rows + fold state → the panel payload (`/api/workbench/fold`) |
 | `web/fold-panel.js` · `.css` | the chip under the composer and its popover |
 | `config.json` | default settings |
-| `tests/test_foldlib.py` · `tests/test_foldweb.py` | 55 offline tests (38 engine + 17 telemetry; no FreeHand, no network) |
+| `tests/test_foldlib.py` · `tests/test_foldweb.py` · `tests/test_index.py` | 67 offline tests (38 engine + 17 telemetry + 12 fold index; no FreeHand, no network) |
 | `patches/freehand-0.1.5-context-fold.patch` | the two core changes: frozen prompt head on resume, `before_compaction` hook |
 | `docs/DESIGN.md` | why the fold is shaped this way |
 | `docs/VERIFICATION.md` | the measurements behind the numbers above |

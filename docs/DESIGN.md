@@ -120,3 +120,28 @@ Directives must be short: the harness caps a hook's refusal reason at 1,000 char
   the hit is within 2 points of the baseline, not counting the call of a later fold.
 - **Tool definitions** are part of the prefix too; the capability line only adds text to the prompt once at session
   start.
+
+## Robustness and agent awareness (0.4)
+
+- **The cut stays at the last user request.** FreeHand adopts an edited transcript between calls and re-appends the
+  in-flight turn's items after it. A fold that summarized part of the current exchange would therefore be undone or
+  duplicated, so the foldable span is always the finished turns before the last real request — never the exchange.
+  A long bash-less turn grows the kept exchange until the next user request; `fh-fold status` shows its size and
+  the fold then takes all of it in one block.
+- **Deterministic fold index.** The digest is the model's prose and its quality varies. `index_facts()` extracts by
+  rule what an agent needs from a folded span and `render_index()` appends it under the digest inside the block:
+  user requests verbatim (first 180 chars, up to 12), tool call counts, bash commands (first line, repeats counted),
+  paths mentioned (URLs excluded), and the error line (last matching line, e.g. `KeyError: 'rows'`) of every tool
+  result that reported one. It is short,
+  bounded, and costs nothing at fold time; it is what makes a digest that forgot something still recoverable
+  without a grep. A merge index lists each merged block's header (span, tokens, date, archive) for provenance.
+- **Heredoc guard.** The directive puts the digest inside `<<'FOLDDIGEST'`. A digest line that is exactly
+  `FOLDDIGEST` or `FOLDMERGE` would end the heredoc early and let the rest run as shell commands, so
+  `check_digest()` refuses such a digest with a message the model can act on (the archive is not written, the
+  transcript is unchanged). The markers inside prose are fine.
+- **Telemetry where the agent looks.** `fh-fold status` prints the last fold's cache line (fold call hit vs
+  baseline, extra miss/cost, calls to recover) and the context window, from the same `foldweb.py` numbers the panel
+  draws; `status_data()` exposes the same under `telemetry`. A status that cannot import `foldweb` still works.
+- **What was deliberately not added.** Mid-exchange folding (see the first point), self-healing of a lost
+  transcript edit (the raw items are still there, so the gate simply fires again and the model folds again), and
+  per-item truncation of oversized tool results (the exchange is in flight; editing it is the same hazard).

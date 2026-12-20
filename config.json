@@ -12,5 +12,6 @@
     900
   ],
   "gate_max_blocks": 6,
-  "compact_veto_max": 3
+  "compact_veto_max": 3,
+  "auto_index": true
 }

@@ -195,10 +195,28 @@ pointerdown both hide it. Two bugs found and fixed on the way: the root was visi
 when the hit cannot reach baseline, provider blip not counted as recovery, pending vs never-recovered, fold after
 last call, stop at the next fold, series cap and fold marks, null window, muted/no state, unknown session).
 
+## 8. Fold index, heredoc guard, status telemetry (0.4.0)
+
+- `tests/test_index.py` (12 tests): request/command/path/error extraction on a synthetic span (URLs excluded,
+  Windows path kept, only the first line of a multi-line command, repeats counted); render caps (12 requests, 8
+  commands, 15 paths, 5 errors) and the "+N more" tails; `auto_index: false` leaves the block exactly as before;
+  a fold block is digest + blank line + index, `stats.index_chars` > 0 and the receipt says so; a merged block's
+  index lists both merged headers; a digest containing a line that is exactly `FOLDDIGEST`, `FOLDMERGE` or
+  `  FOLDDIGEST  ` is refused with the heredoc message and nothing is written; the markers in prose fold fine;
+  status reports "last fold B0001: its call hit 20.0% vs 99.0% baseline … back after 1 call(s)" and
+  "context window: 32.0K / 128.0K tokens used · 75.0% left", and stays silent without folds/journal.
+- Whole suite: 67 offline tests, all passing (`python -m unittest discover -s tests`).
+- Live status on this session after B0003 (read back through the same code path):
+  `last fold B0003: its call hit 47.4% vs 97.9% baseline · extra miss 5196 tok · +$0.000069 · back after 1 call(s)
+  / 1 turn(s) (hit 90.2%, overhead 164 <= allow 430)` and `context window: 91.2K / 256.0K tokens used · 64.4% left`.
+- The directives (post_turn notice, pre_bash gate, compaction handoff) now say the factual index is appended, so
+  the model spends its digest on decisions and results; the gate text stays under the harness's 1000-char limit
+  (asserted in `test_gate_text_fits_the_hook_limit`).
+
 ## 7. Reproduce
 
 ```bash
-# the offline suite (55 tests, no network):
+# the offline suite (67 tests, no network):
 python -m unittest discover -s tests
 
 # fold status for a session:

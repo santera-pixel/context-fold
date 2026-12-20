@@ -38,6 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "digest_target_words": [300, 900],
     "gate_max_blocks": 6,
     "compact_veto_max": 3,
+    "auto_index": True,
 }
 
 
@@ -356,8 +357,11 @@ def block_header(bid: str, an: Analysis, at: str, archive: str) -> str:
             f"before this fold) · ~{fmt_k(an.foldable_tokens)} tokens est. · {at} · archive: {archive}")
 
 
-def make_block(bid: str, header: str, digest: str) -> dict[str, Any]:
-    return {"role": "user", "content": header + "\n\n" + digest.strip()}
+def make_block(bid: str, header: str, digest: str, index: str = "") -> dict[str, Any]:
+    body = digest.strip()
+    if index.strip():
+        body += "\n\n" + index.strip()
+    return {"role": "user", "content": header + "\n\n" + body}
 
 
 # ---- fold -------------------------------------------------------------------------------------------------------- #
@@ -375,6 +379,10 @@ def check_digest(digest: str, cfg: dict[str, Any], an: Analysis | None, force: b
     digest = (digest or "").strip()
     if not digest:
         raise FoldError("empty digest: nothing was folded. Write the digest inside the heredoc or pass --digest-file PATH.")
+    for marker in ("FOLDDIGEST", "FOLDMERGE"):
+        if any(line.strip() == marker for line in digest.splitlines()):
+            raise FoldError(f"the digest has a line that is exactly {marker}: that would end the heredoc early and "
+                            "run the rest as shell commands. Remove or reword that line and send the fold again.")
     need = int(cfg.get("digest_min_chars") or 0)
     if not force and len(digest) < need:
         span = f" a {fmt_k(an.foldable_tokens)}-token span" if an and an.foldable_tokens else " the folded span"
@@ -393,6 +401,115 @@ def count_classes(items: Sequence[dict[str, Any]], indices: Iterable[int]) -> di
             role = "note" if is_note(it) else "request" if is_request(it) else "user"
         out[role] = out.get(role, 0) + 1
     return out
+
+
+INDEX_HEAD = "— fold index (written by fh-fold, not by the model) —"
+_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\x22\x27`<>|]+|(?:[\w.\-]+/)+[\w.\-]+")
+_ERROR_RE = re.compile(r"(?i)\b(traceback|error|exception|failed|failure|not found|no such file|denied|exit code [1-9]\d*|[a-z_]*error|[a-z_]*exception)\b")
+
+
+def _short(text: Any, limit: int) -> str:
+    t = " ".join(str(text or "").split())
+    return t if len(t) <= limit else t[: limit - 1].rstrip() + "…"
+
+
+def _bash_command(args: Any) -> str:
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return args
+    return str(args.get("command") or "") if isinstance(args, dict) else ""
+
+
+def index_facts(items: Sequence[dict[str, Any]], indices: Iterable[int]) -> dict[str, Any]:
+    """The facts an agent needs kept from a folded span, pulled out by rule rather than by the model: the user's
+    requests verbatim, the commands it ran, the paths it touched, the tool errors it saw."""
+    facts: dict[str, Any] = {"requests": [], "tools": {}, "bash": [], "paths": [], "errors": [], "counts": {}}
+    seen_paths: set[str] = set()
+    seen_err: set[str] = set()
+    for i in indices:
+        it = items[i]
+        role = str(it.get("role") or "?")
+        facts["counts"][role] = facts["counts"].get(role, 0) + 1
+        txt = item_text(it)
+        if is_request(it):
+            facts["requests"].append((i, _short(txt, 180)))
+        for tc in (it.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "?")
+            facts["tools"][name] = facts["tools"].get(name, 0) + 1
+            cmd = _bash_command(fn.get("arguments"))
+            if name == "bash" and cmd:
+                line = _short(cmd.splitlines()[0], 90)
+                hit = next((b for b in facts["bash"] if b[0] == line), None)
+                if hit:
+                    facts["bash"][facts["bash"].index(hit)] = (line, hit[1] + 1)
+                else:
+                    facts["bash"].append((line, 1))
+        if role in ("assistant", "tool"):
+            for m in _PATH_RE.finditer(txt):
+                p = m.group(0).rstrip(").,;:'\"")
+                if not p or not any(ch.isalpha() for ch in p) or p in seen_paths:
+                    continue
+                if txt[max(0, m.start() - 2):m.start()] in ("//", "/") or txt[max(0, m.start() - 1):m.start()] == "/":
+                    continue                       # part of a URL, not a path
+                seen_paths.add(p)
+                facts["paths"].append(p)
+        if role == "tool" and txt:
+            hit = None
+            for line in txt.splitlines():
+                if _ERROR_RE.search(line):
+                    hit = _short(line, 110)          # the last match: a traceback ends with its real error
+            if hit and hit not in seen_err:
+                seen_err.add(hit)
+                facts["errors"].append(hit)
+    return facts
+
+
+def render_index(facts: dict[str, Any], *, requests_max: int = 12, bash_max: int = 8, paths_max: int = 15,
+                 errors_max: int = 5) -> str:
+    """The deterministic fold index: plain text appended under the digest inside every block."""
+    out = [INDEX_HEAD]
+    reqs = facts["requests"]
+    if reqs:
+        out.append("user requests in this span (verbatim, shortened):")
+        out.extend(f"  · item {i}: \u201c{t}\u201d" for i, t in reqs[:requests_max])
+        if len(reqs) > requests_max:
+            out.append(f"  · … {len(reqs) - requests_max} more requests are in the archive")
+    tools = facts["tools"]
+    if tools:
+        out.append("tool calls: " + ", ".join(f"{n} × {c}" for n, c in sorted(tools.items(), key=lambda kv: -kv[1])))
+    if facts["bash"]:
+        shown = facts["bash"][:bash_max]
+        out.append("bash commands: " + "; ".join(f"\u201c{c}\u201d" + (f" ×{k}" if k > 1 else "") for c, k in shown)
+                   + (f" (+{len(facts['bash']) - len(shown)} more)" if len(facts["bash"]) > len(shown) else ""))
+    if facts["paths"]:
+        shown = facts["paths"][:paths_max]
+        out.append("paths mentioned: " + ", ".join(shown)
+                   + (f" (+{len(facts['paths']) - len(shown)} more)" if len(facts["paths"]) > len(shown) else ""))
+    if facts["errors"]:
+        out.append("tool results reporting errors:")
+        out.extend(f"  · {e}" for e in facts["errors"][:errors_max])
+    if len(out) == 1:
+        return ""
+    return "\n".join(out)
+
+
+def auto_index(items: Sequence[dict[str, Any]], indices: Iterable[int], cfg: dict[str, Any] | None = None) -> str:
+    """The fold index for a fold, or "" when auto_index is off in the settings."""
+    if not (cfg or DEFAULTS).get("auto_index", True):
+        return ""
+    return render_index(index_facts(items, indices))
+
+
+def merge_index(merged_items: Sequence[dict[str, Any]]) -> str:
+    """The fold index for a merge: each merged block's header (span, tokens, date, archive) kept as plain lines."""
+    lines = [INDEX_HEAD, "blocks merged (their digests are summarized above; their full text is in the archives):"]
+    for it in merged_items:
+        txt = item_text(it)
+        lines.append("  · " + _short(txt.splitlines()[0] if txt else "", 240))
+    return "\n".join(lines)
 
 
 def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = None, dry_run: bool = False,
@@ -420,7 +537,8 @@ def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = N
     archive_rel = f"{FOLDS_DIRNAME}/{bid}.md"
     archive_abs = session_dir / archive_rel
     header = block_header(bid, an, at, archive_abs.as_posix())
-    block = make_block(bid, header, digest)
+    index = auto_index(items, an.foldable, cfg)
+    block = make_block(bid, header, digest, index)
     kept_blocks = [items[i] for i, _ in an.blocks if i < an.cut]
     new_items = kept_blocks + [block] + items[an.cut:]
     bad = verify_items(new_items)
@@ -430,8 +548,8 @@ def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = N
                              tokens=an.foldable_tokens)
     stats = {"block": bid, "at": at, "items": len(an.foldable), "first": an.foldable[0], "last": an.foldable[-1],
              "chars": an.foldable_chars, "tokens": an.foldable_tokens, "digest_chars": len(digest),
-             "archive": archive_rel, "items_before": len(items), "items_after": len(new_items),
-             "classes": count_classes(items, an.foldable)}
+             "index_chars": len(index), "archive": archive_rel, "items_before": len(items),
+             "items_after": len(new_items), "classes": count_classes(items, an.foldable)}
     if not dry_run:
         atomic_write_text(archive_abs, archive)
         write_transcript(path, new_items)
@@ -453,7 +571,8 @@ def fold_receipt(stats: dict[str, Any], an: Analysis, *, dry_run: bool, archive_
     n_blocks = len([1 for _, b in an.blocks if b]) + (0 if dry_run else 1)
     text = (
         f"{head}folded {stats['items']} items ({classes}) into block {stats['block']}: "
-        f"~{fmt_k(stats['tokens'])} tokens of raw context replaced by a {stats['digest_chars']}-char digest. "
+        f"~{fmt_k(stats['tokens'])} tokens of raw context replaced by a {stats['digest_chars']}-char digest"
+        f"{' (+ ' + str(stats['index_chars']) + '-char fold index)' if stats.get('index_chars') else ''}. "
         f"Transcript {stats['items_before']} -> {stats['items_after']} items; kept raw: the current exchange "
         f"(items {an.cut}–{an.n - 1} before the fold). Blocks in the stack now: {n_blocks}.\n"
         f"archive: {archive_abs}"
@@ -578,14 +697,15 @@ def merge_blocks(session_dir: Path, ids: Sequence[str], *, digest: str, cfg: dic
     archive = "".join(f"{n:06d}| {line}\n" for n, line in enumerate(lines, 1))
     header = (f"[fold block {mid}] merged {len(ids)} blocks ({', '.join(ids)}) · ~{fmt_k(tokens)} tokens est. · {at} · "
               f"archive: {archive_abs.as_posix()}")
-    block = make_block(mid, header, digest)
+    index = merge_index(merged_items) if cfg.get("auto_index", True) else ""
+    block = make_block(mid, header, digest, index)
     new_items = items[:pos[0]] + [block] + items[pos[-1] + 1:]
     bad = verify_items(new_items)
     if bad:
         raise FoldError("refusing to merge: the result would not be a valid conversation: " + "; ".join(bad[:3]))
     stats = {"block": mid, "at": at, "merged": ids, "items": len(ids), "chars": chars, "tokens": tokens,
-             "digest_chars": len(digest), "archive": archive_rel, "items_before": len(items),
-             "items_after": len(new_items)}
+             "digest_chars": len(digest), "index_chars": len(index), "archive": archive_rel,
+             "items_before": len(items), "items_after": len(new_items)}
     if not dry_run:
         atomic_write_text(archive_abs, archive)
         write_transcript(path, new_items)
@@ -653,7 +773,9 @@ def nudge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict
         f"\n"
         f"fh-fold first archives those items to {archive_rel} (line-numbered plain text, searchable with grep and "
         f"readable with sed) and then replaces them in the transcript with your digest as block {bid} — nothing is "
-        f"lost. Keep paths, ids, numbers and names verbatim; never send an empty digest. After its receipt, carry on "
+        f"lost. fh-fold appends its own factual fold index under your digest (user requests verbatim, commands, "
+        f"paths, tool errors), so put decisions, results, numbers, ids and open threads in yours; never send an "
+        f"empty digest. After its receipt, carry on "
         f"with the user's request.{_merge_hint(an, cfg, bid)}"
     )
 
@@ -673,7 +795,8 @@ def gate_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[
         f"FOLDDIGEST\n"
         f"\n"
         f"fh-fold archives those items to {FOLDS_DIRNAME}/{bid}.md (searchable) and replaces them with your digest as "
-        f"block {bid}. After its receipt, re-run the blocked command."
+        f"block {bid} (plus a factual fold index fh-fold writes under it). After its receipt, re-run the blocked "
+        f"command."
     )
 
 
@@ -791,7 +914,8 @@ def compaction_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state:
         f"<{_span_spec(first, last)}>\n"
         f"FOLDDIGEST\n\n"
         f"fh-fold archives those items to {FOLDS_DIRNAME}/{bid}.md (searchable) and replaces them with your digest as "
-        f"block {bid}. After its receipt, carry on with the user's request."
+        f"block {bid} (plus a factual fold index fh-fold writes under it). After its receipt, carry on with the "
+        f"user's request."
     )
 
 
@@ -860,6 +984,22 @@ def maybe_nudge(session_dir: Path, *, cfg: dict[str, Any] | None = None, event: 
 
 # ---- status ------------------------------------------------------------------------------------------------------ #
 
+def _telemetry(session_dir: Path) -> dict[str, Any] | None:
+    """What the Fold panel knows about the last fold and the context window, or None (status still works when
+    foldweb.py is absent)."""
+    try:
+        import foldweb
+        d = foldweb.panel(Path(session_dir).name, directory=Path(session_dir))
+    except Exception:  # noqa: BLE001 - status must not depend on the telemetry module
+        return None
+    if not d.get("ok"):
+        return None
+    last = d.get("last_fold") or None
+    keys = ("block", "call", "turn", "hit", "baseline_hit", "extra_miss", "extra_cost", "recovered",
+            "recovered_calls", "recovered_turns", "recovered_hit", "recovered_overhead", "tail_overhead", "tail_allow")
+    return {"context": d.get("context") or {}, "last_fold": ({k: last.get(k) for k in keys} if last else None)}
+
+
 def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     session_dir = Path(session_dir)
     cfg = cfg or load_config(session_dir)
@@ -867,6 +1007,7 @@ def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[st
     an = analyze(items, cfg)
     state = load_state(session_dir)
     return {
+        "telemetry": _telemetry(session_dir),
         "session": session_dir.name, "dir": session_dir.as_posix(), "enabled": bool(cfg.get("enabled", True)),
         "disabled_marker": disabled(session_dir),
         "items": an.n, "tokens_est": an.total_tokens, "chars": an.total_chars,
@@ -907,6 +1048,25 @@ def status_text(session_dir: Path, cfg: dict[str, Any] | None = None) -> str:
     else:
         out.append("blocks: none")
     out.append(f"next block: {d['next_block']} · archive dir: {d['archive_dir']}")
+    tel = d.get("telemetry") or {}
+    last = tel.get("last_fold")
+    if last:
+        if not last.get("call"):
+            rec = "pending (no call recorded after it yet)"
+        elif last.get("recovered") is True:
+            rec = (f"back after {last.get('recovered_calls')} call(s) / {last.get('recovered_turns')} turn(s) "
+                   f"(hit {last.get('recovered_hit')}%, overhead {last.get('recovered_overhead')} <= allow "
+                   f"{last.get('tail_allow')})")
+        elif last.get("recovered") is False:
+            rec = f"not back yet (overhead {last.get('tail_overhead')} > allow {last.get('tail_allow')})"
+        else:
+            rec = "pending"
+        out.append(f"last fold {last.get('block')}: its call hit {last.get('hit')}% vs {last.get('baseline_hit')}% "
+                   f"baseline · extra miss {last.get('extra_miss')} tok · +${last.get('extra_cost') or 0:.6f} · {rec}")
+    ctx = tel.get("context") or {}
+    if ctx.get("window"):
+        out.append(f"context window: {fmt_k(ctx.get('used') or 0)} / {fmt_k(ctx.get('window') or 0)} tokens used · "
+                   f"{ctx.get('pct_left')}% left")
     out.append(f"nudges so far: {d['state'].get('nudges', 0)} · folds: {len(d['state'].get('folds') or [])} · "
                f"merges: {len(d['state'].get('merges') or [])} · gate blocks: {d['state'].get('gate_blocks', 0)}"
                + (f" · gate bypasses: {d['state']['gate_bypass']}" if d["state"].get("gate_bypass") else ""))

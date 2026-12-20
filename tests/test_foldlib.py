@@ -121,7 +121,7 @@ class TestApply(SessionCase):
         self.assertEqual(len(out), 1 + (len(items) - an.cut))
         self.assertTrue(fl.is_block(out[0]))
         self.assertEqual(fl.block_id(out[0]), "B0001")
-        self.assertTrue(out[0]["content"].rstrip().endswith(DIGEST))
+        self.assertIn(DIGEST + "\n\n" + fl.INDEX_HEAD, out[0]["content"])   # digest, then the fold index
         self.assertIn("archive:", out[0]["content"].splitlines()[0])
         self.assertEqual(out[1:], items[an.cut:])
         self.assertEqual(res.block_id, "B0001")
@@ -152,7 +152,7 @@ class TestApply(SessionCase):
         self.assertEqual(fl.block_id(out[0]), "B0001")
         self.assertEqual(out[0]["content"], block1)             # unchanged: the cache prefix survives
         self.assertEqual(fl.block_id(out[1]), "B0002")
-        self.assertTrue(out[1]["content"].rstrip().endswith("second"))
+        self.assertIn("second" + "\n\n" + fl.INDEX_HEAD, out[1]["content"])
         self.assertEqual(res.block_id, "B0002")
         self.assertTrue((self.dir / "folds" / "B0002.md").is_file())
 
@@ -223,7 +223,7 @@ class TestMerge(SessionCase):
         out = self.items()
         self.assertEqual(res.block_id, "M0001")
         self.assertEqual(fl.block_id(out[0]), "M0001")
-        self.assertTrue(out[0]["content"].rstrip().endswith("Merged: " + DIGEST))
+        self.assertIn("Merged: " + DIGEST + "\n\n" + fl.INDEX_HEAD, out[0]["content"])
         self.assertEqual(out[1:], items[2:])
         arch = (self.dir / "folds" / "M0001.md").read_text(encoding="utf-8")
         self.assertIn("block B0001", arch)
