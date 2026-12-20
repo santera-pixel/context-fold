@@ -49,13 +49,30 @@
 
   const state = { open: false, session: "", data: null, at: 0, asking: false, drawn: "" };
 
-  function mount() {
+  // The rail is the one row directly under the composer: Context Fold's chip sits on its left and the meters' chips
+  // on its right. Whichever add-on loads first makes the row and the others join it; if the page ever moves the
+  // row, it is put back under the composer. The row keeps its height with or without a chip.
+  function rail() {
     const composer = document.getElementById("composer");
-    if (!composer || !composer.parentNode) return false;
-    if (root.parentNode !== composer.parentNode || root.previousElementSibling !== composer) {
-      composer.insertAdjacentElement("afterend", root);      // directly under the composer, left side
+    if (!composer || !composer.parentNode) return null;
+    let bar = document.getElementById("fh-rail");
+    if (!bar) {
+      bar = el("div", "fh-rail");
+      bar.id = "fh-rail";
     }
-    return true;
+    if (bar.previousElementSibling !== composer) composer.insertAdjacentElement("afterend", bar);
+    if (root.parentNode !== bar) bar.append(root);
+    return bar;
+  }
+  function mount() { return Boolean(rail()); }
+  let watching = false;
+  function watchRail() {
+    if (watching || typeof MutationObserver !== "function") return;
+    const composer = document.getElementById("composer");
+    const dock = composer && composer.parentNode;
+    if (!dock) return;
+    watching = true;
+    new MutationObserver(() => { rail(); }).observe(dock, { childList: true });
   }
 
   function setOpen(open) {
@@ -107,6 +124,7 @@
   }
 
   function draw() {
+    if (!rail()) return;
     const d = state.data;
     if (!d || !d.ok) { root.hidden = true; return; }
     root.hidden = false;
@@ -207,14 +225,21 @@
 
   window.freehandFoldPanel = { refresh: () => ask(true), toggle: () => setOpen(!state.open), get data() { return state.data; } };
   addEventListener("freehand-session", (event) => setSession(event.detail && event.detail.id ? event.detail.id : ""));
+  // A new conversation clears the open session without announcing another one, so the open conversation is read
+  // from the page's own view on every state change too: a chip never shows numbers that belong to another one.
   addEventListener("freehand-state", () => {
-    let busy = false;
-    try { busy = Boolean(typeof view !== "undefined" && view.state && view.state.busy); } catch (e) { /* no view yet */ }
+    let busy = false, sid = "";
+    try {
+      busy = Boolean(typeof view !== "undefined" && view.state && view.state.busy);
+      sid = (typeof view !== "undefined" && view.session) || "";
+    } catch (e) { /* no view yet */ }
+    if (sid !== state.session) setSession(sid);
     if (!busy) ask(true);
   });
   setInterval(() => { if (!document.hidden && state.session) ask(state.open); }, REFRESH_MS);
   const start = () => {
     mount();
+    watchRail();
     try { if (typeof view !== "undefined" && view.session) setSession(view.session); } catch (e) { /* nothing open yet */ }
   };
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", start, { once: true });

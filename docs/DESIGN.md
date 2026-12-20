@@ -121,6 +121,19 @@ Directives must be short: the harness caps a hook's refusal reason at 1,000 char
 - **Tool definitions** are part of the prefix too; the capability line only adds text to the prompt once at session
   start.
 
+## The Fold panel and the shared rail (0.4.1)
+
+`foldweb.py` turns the journal's `model_call` rows and `folds/state.json` into the panel payload; `web/fold-panel.js`
+draws it. The chip does not sit in FreeHand's hint line. The script creates a shared rail (`#fh-rail`) and inserts it
+directly after `#composer` (`composer.insertAdjacentElement("afterend", ...)`), re-asserting the position whenever
+`#dock`'s children change. Context Fold's chip takes the left end (`margin-right: auto`); the OpenRouter and Command
+Code meter chips (add-ons `openrouter-meter` / `command-code-meter` 1.1.0) take the right end. The rail has a fixed
+min-height (30 px) so nothing below it moves when chips appear or disappear, and `[hidden]` children are removed from
+layout explicitly (`#fh-rail > [hidden] { display: none !important }`) because the panel's own `display: flex` would
+otherwise beat the user-agent `[hidden]` rule. Session changes are followed through `freehand-session` and
+`freehand-state` (the app's *New conversation* fires only the latter), so the chip clears instead of showing the
+previous conversation.
+
 ## Robustness and agent awareness (0.4)
 
 - **The cut stays at the last user request.** FreeHand adopts an edited transcript between calls and re-appends the

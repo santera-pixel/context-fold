@@ -27,7 +27,7 @@ after    [ system+tools ][ B0001 digest ][ B0002 digest ][ request 9 ][ current 
 | `fh-fold` binary | `status · apply · merge · show · enable · disable · config` |
 | `freehand fold` | the same CLI registered as an add-on command |
 | `before_compaction` hook | if a fold is due, vetoes FreeHand's compaction and hands the model the fold directive instead (after `compact_veto_max` vetoes compaction runs as a last resort) |
-| `fold` workbench action + web assets | the Fold chip and popover under the composer (`foldweb.py`, `web/fold-panel.js`, `web/fold-panel.css`) |
+| `fold` workbench action + web assets | the Fold chip and popover on the shared rail under the composer (`foldweb.py`, `web/fold-panel.js`, `web/fold-panel.css`) |
 | capability line | tells the model what `fh-fold` is and that `[fold]` notices must be followed |
 
 The harness needs no patch for folding: hooks may edit `<session>/transcript.json` while a turn is in flight —
@@ -105,8 +105,11 @@ a transcript with nothing foldable left.
 
 ## The Fold panel
 
-Below the composer, on the left, a chip summarises the session: `Fold 3 · 77% ctx left`. Click it for the
-popover:
+On the shared rail directly under the composer, on the left, a chip summarises the session: `Fold 3 · 77% ctx left`.
+(The rail is one 30 px row: the Fold chip on the left, the OpenRouter and Command Code meter chips on the right.
+Whichever add-on loads first creates `#fh-rail` right after the composer and the others join it; the rail keeps its
+height when a chip hides, so the composer never moves. Session changes are followed through `freehand-session` and
+`freehand-state`, so *New conversation* clears the chip.) Click it for the popover:
 
 ![The Fold popover open above the chip in the FreeHand web app](docs/fold-panel.png)
 
