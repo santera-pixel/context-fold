@@ -419,8 +419,8 @@ Run the tests with `python -m unittest discover -s tests` from this folder.
 
 ## 1.0.0 criteria
 
-Context Fold moves from 0.9.x to 1.0.0 when all six hold; the evidence for each is in
-[docs/VERIFICATION.md](docs/VERIFICATION.md).
+Context Fold moves from 0.9.x to 1.0.0 when all six hold. All six held at tag `v1.0.0` (2026-12-20); the evidence
+for each is in [docs/VERIFICATION.md](docs/VERIFICATION.md) section 15.
 
 1. **Nothing is lost** — the synthetic soak and the `--copy-of` real-session soak restore every block and every
    written marker is back in the transcript; `verify` reports no problems.
@@ -457,5 +457,9 @@ Context Fold moves from 0.9.x to 1.0.0 when all six hold; the evidence for each 
   write guard (resume note + compaction hook wired on that agent).
 - Shell-free turns (no bash call) are still folded by the end-of-turn notice, and an attached image message
   (`freehand see`) counts as a user request, so it moves the fold cut to just after itself.
+- Which items are foldable is decided by transcript shape only (user request, assistant text, tool call with
+  its result, note), not by reading their meaning.
+- Digest fact coverage is a warning, not a guarantee: on live sessions digests mentioned about half the index
+  facts (`facts 11/21`, `12/20`); every fact is still in the searchable archive.
 
 MIT licensed.

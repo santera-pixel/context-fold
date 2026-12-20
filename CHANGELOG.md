@@ -2,11 +2,29 @@
 
 All notable changes to Context Fold are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/):
-0.x releases are pre-1.0, so a minor bump can change behaviour. Dates are the release date (UTC).
+From 1.0.0 on, a major bump means a breaking change to the transcript block format, the state file, the hook
+contract or the CLI; 0.x minors were pre-1.0. Dates are the release date (UTC).
 
 ## [Unreleased]
 
 Nothing yet.
+
+## [1.0.0] - 2026-12-20
+
+First stable release. All six [1.0.0 criteria](README.md#100-criteria) hold; the evidence is in
+[docs/VERIFICATION.md](docs/VERIFICATION.md) section 15. The code is the 0.9.1 tree unchanged: 1.0.0 is 0.9.1 plus
+the release records, the tag on the tip of `main`, and the install-from-URL check run against the tag.
+
+### Added
+
+- README `## 1.0.0 criteria` and `docs/VERIFICATION.md` section 15: the release checklist with the test, soak,
+  live-panel, CI and install numbers behind each item.
+- Two limits stated explicitly under Known limits: classification of foldable items is by transcript shape only,
+  and digest fact coverage is a warning (`facts present/total`), not a guarantee.
+
+### Changed
+
+- `addon.json` version 1.0.0.
 
 ## [0.9.1] - 2026-12-20
 
@@ -176,7 +194,8 @@ First working release.
   `before_compaction`) and the `freehand fold` command / `fold` workbench action.
 - `addon.json`, `config.json`, offline tests under `tests/`.
 
-[Unreleased]: https://github.com/santera-pixel/context-fold/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/santera-pixel/context-fold/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/santera-pixel/context-fold/releases/tag/v1.0.0
 [0.9.1]: https://github.com/santera-pixel/context-fold/releases/tag/v0.9.1
 [0.9.0]: https://github.com/santera-pixel/context-fold/releases/tag/v0.9.0
 [0.8.0]: https://github.com/santera-pixel/context-fold/releases/tag/v0.8.0
