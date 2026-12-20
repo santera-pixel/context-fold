@@ -2,8 +2,9 @@
 
 Cache-preserving context folding for long FreeHand sessions.
 
-Repository: <https://github.com/santera-pixel/context-fold> · CI: [tests workflow](https://github.com/santera-pixel/context-fold/actions) ·
-Changes: [CHANGELOG.md](CHANGELOG.md) · License: MIT
+[![tests](https://github.com/santera-pixel/context-fold/actions/workflows/ci.yml/badge.svg)](https://github.com/santera-pixel/context-fold/actions/workflows/ci.yml)
+
+Repository: <https://github.com/santera-pixel/context-fold> · Changes: [CHANGELOG.md](CHANGELOG.md) · License: MIT
 
 A FreeHand transcript is only ever appended to (`keep + add`), which is what makes the provider's prompt cache pay
 off: every request repeats the previous one word for word and only the new tail is read at full price. Compaction
