@@ -252,4 +252,15 @@ Tests (`tests/test_restore.py`, 24): exact round trip, raw shape, dry-run, unkno
 
 **The soak on a real session.** Synthetic exchanges are regular by construction; a real session has paths, errors, long tool arguments, pre-0.6.0 blocks without raw copies and a fold index quoting all of it. `--copy-of <dir>` copies the transcript, `folds/`, `.state/`, `log/` and `config.json` into a temp directory and runs the same random sequence there. Two additions make that meaningful: `op_real_restore` restores the first real block that has a raw copy and checks the spliced transcript against that raw copy item for item, and `copy_ids` (every block the transcript and state mention on arrival) lets the invariant checks ignore pre-existing warnings of the copied session, such as an older block without a raw copy that only becomes visible again after unwrapping a merge. The synthetic `digest()` now copies the index facts (`Facts: …`) so the generated digests satisfy the fact check the way a careful model would.
 
+## Session titles (1.0.1)
+
+FreeHand's `session.info()` computes `title = session.json["title"] or first_user_text(transcript.json)`. A fold
+replaces the first user message with the block header, so the derived title became the fold header and changed on
+every fold. The fix lives in the addon, not in FreeHand: `ensure_session_title(session_dir)` runs inside the lock
+in `apply_fold` and `merge_blocks` before the transcript is rewritten. If `session.json` has no `title` and
+`messages.json` has a first message, the first line of it is clipped exactly as FreeHand's `clip_title` clips it
+(80 chars, word boundary, ellipsis) and stored as `title`. FreeHand keeps unknown keys in `session.json` (its own
+`set_title` and flag writes rewrite the same dict), so the stored title survives. Restore and undo leave it in
+place, which is also the title FreeHand would derive once the first message is back.
+
 **Known limit.** Classification is by shape only: an image item whose text is a bare `.png` name but written by something other than `see` would also count as an attachment (harmless: it only means the cut does not land on it).

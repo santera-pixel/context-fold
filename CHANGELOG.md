@@ -9,6 +9,18 @@ contract or the CLI; 0.x minors were pre-1.0. Dates are the release date (UTC).
 
 Nothing yet.
 
+## [1.0.1] - 2026-12-20
+
+### Fixed
+
+- Folding used to turn the session's name in the FreeHand sidebar into the fold header (`[fold block B0001] folded
+  …`): with no stored title FreeHand names a session after the first user message in `transcript.json`, and a fold
+  replaces that message with its block header. Before replacing the transcript, `apply_fold` and `merge_blocks` now
+  write the person's real first line (first line of the first `messages.json` record, clipped to 80 chars at a word
+  like FreeHand's own titles) into `session.json` as `title` - the field FreeHand's `set_title` uses. An existing
+  title is never touched and nothing is written when there are no recorded messages. The five sessions on this
+  machine whose titles had already become fold headers were repaired with the same helper.
+
 ## [1.0.0] - 2026-12-20
 
 First stable release. All six [1.0.0 criteria](README.md#100-criteria) hold; the evidence is in
@@ -195,6 +207,7 @@ First working release.
 - `addon.json`, `config.json`, offline tests under `tests/`.
 
 [Unreleased]: https://github.com/santera-pixel/context-fold/compare/v1.0.0...HEAD
+[1.0.1]: https://github.com/santera-pixel/context-fold/releases/tag/v1.0.1
 [1.0.0]: https://github.com/santera-pixel/context-fold/releases/tag/v1.0.0
 [0.9.1]: https://github.com/santera-pixel/context-fold/releases/tag/v0.9.1
 [0.9.0]: https://github.com/santera-pixel/context-fold/releases/tag/v0.9.0

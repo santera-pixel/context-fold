@@ -417,6 +417,15 @@ Run the tests with `python -m unittest discover -s tests` from this folder.
   archive and raw copy. `used_ids()` now takes the next id from the transcript plus every block recorded in
   `folds/state.json`, so B0001 or M0001 is never issued twice in a session.
 
+## Session titles (1.0.1)
+
+FreeHand shows a session with no stored `title` under the first user message of `transcript.json`. A fold replaces
+that message with the `[fold block …]` header, which made folded sessions appear in the sidebar as
+`[fold block B0001] folded 48 items …`. Before writing a fold or a merge, `ensure_session_title()` now stores the
+person's real first line (first line of the first `messages.json` record, clipped to 80 chars at a word, as
+FreeHand's own titles are) in `session.json` as `title`. An existing title is never changed, and a session with no
+`messages.json` is left alone.
+
 ## 1.0.0 criteria
 
 Context Fold moves from 0.9.x to 1.0.0 when all six hold. All six held at tag `v1.0.0` (2026-12-20); the evidence

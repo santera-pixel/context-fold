@@ -319,3 +319,16 @@ All six [1.0.0 criteria](../README.md#100-criteria) held at tag `v1.0.0`. The co
 - Visible: the Fold panel payload recorded in section 14 (`cache {warm, hit 97.5, calls 983}`, `savings {folded_tokens 427826, stack_tokens 15973, saved_pct 96.3}`, alarms, history, health) is what the 1.0.0 panel serves.
 - Bounded and documented: README `## 1.0.0 criteria`, Known limits (shape-only classification, fact coverage is a warning), DESIGN, this file and CHANGELOG `[1.0.0]` are part of the tagged tree.
 - Shipping: `addon.json` version `1.0.0`; install from the GitHub URL in a clean `FREEHAND_HOME` → `installed context-fold 1.0.0`, `freehand addons list` shows `context-fold 1.0.0 [enabled]`, `freehand addons doctor context-fold` → `context-fold: ok`, `freehand addons update context-fold` → `context-fold: Already up to date.`; `fh-fold selftest` → 14 checks `ok` (integration: runtime · FreeHand 0.1.5). CI run 50673670630 on the release commit `b69d39f` (tag `v1.0.0`): 12/12 jobs green on ubuntu/windows/macos × Python 3.10–3.13. This section was committed after that run and the tag moved forward to this commit; CI run 50673860950 on the tag commit `47d36ab` (this section): 12/12 jobs green.
+
+## 16. Session titles after a fold (1.0.1)
+
+- Unit: `tests/test_foldlib.py::TestSessionTitle` (3 tests): a fold stores the real first message in `session.json`
+  as `title` (clipped to 80 chars at a word, matching FreeHand's `clip_title`) while the transcript's first user
+  item is now the fold block; an existing title is not overwritten; no `messages.json` -> no title invented.
+- Suite: `python -m unittest discover -s tests` -> `Ran 180 tests ... OK`.
+- Live: on this machine five sessions in the `New folder` project whose transcript starts with a fold block had no
+  `title` and displayed the fold header (`20261220-143119-6ce192` -> `[fold block M0004] merged 7 blocks ...`,
+  `162705-13f034`, `172409-e75de0`, `182546-7c6f7e`, `test-restore-5645`); `ensure_session_title()` repaired all
+  five to their real first lines (e.g. `yo, since commandcode plan ran out i switched to openrouter ...`,
+  `say, deepseek v4.1 1214 have the ability to do parallel tool calling ...`), matching what `messages.json`
+  records.
