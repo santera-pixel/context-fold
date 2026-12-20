@@ -26,10 +26,27 @@ after    [ system+tools ][ B0001 digest ][ B0002 digest ][ request 9 ][ current 
 | `post_turn`, `on_session_start` hooks | append one `[fold] REQUIRED NOW …` notice (or a merge notice) at the end of the transcript |
 | `fh-fold` binary | `status · apply · merge · show · enable · disable · config` |
 | `freehand fold` | the same CLI registered as an add-on command |
+| `before_compaction` hook | if a fold is due, vetoes FreeHand's compaction and hands the model the fold directive instead (after `compact_veto_max` vetoes compaction runs as a last resort) |
+| `fold` workbench action + web assets | the Fold chip and popover under the composer (`foldweb.py`, `web/fold-panel.js`, `web/fold-panel.css`) |
 | capability line | tells the model what `fh-fold` is and that `[fold]` notices must be followed |
 
-The harness needs no patch: hooks may edit `<session>/transcript.json` while a turn is in flight — FreeHand adopts
-the edit (`load_transcript_if_edited`, journal `transcript_edit`) and keeps the in-flight turn's items.
+The harness needs no patch for folding: hooks may edit `<session>/transcript.json` while a turn is in flight —
+FreeHand adopts the edit (`load_transcript_if_edited`, journal `transcript_edit`) and keeps the in-flight turn's
+items.
+
+Two core FreeHand changes are what make Fold a full replacement and keep the prompt head frozen (0.1.5):
+
+- `before_compaction` hook event + `before_compaction_hook` in `runtime/agent.py compact_context()`: a non-zero
+  hook exit skips compaction for this request, appends the hook's text as a note and journals
+  `compaction_deferred`; `force=True` (overflow) still compacts.
+- `session.capability_update()`: when FreeHand used to call `refresh_capabilities` on resume it rewrote
+  `prompt.md` (the head of every request → a full cache miss). Now the prompt stays frozen and only the
+  added/removed capability lines are appended as a `[harness]` note (journal `capabilities_note`).
+
+The patch is in [`patches/freehand-0.1.5-context-fold.patch`](patches/freehand-0.1.5-context-fold.patch) and applies
+with `git apply -p1` from the site-packages folder that contains `freehand/` (it is a plain unified diff; MSYS
+`patch` refuses its CRLF line endings). Without the patch, folding still works; compaction is not replaced and a
+resumed session whose capabilities changed still loses its prompt cache from the top.
 
 ## How a fold happens
 
@@ -50,6 +67,47 @@ last transcript item so the model sees it before its next request.
 When the digest stack itself grows past `merge_hint_tokens`, the gate asks for a tier-2 merge
 (`fh-fold merge B0001-B0002` → `M0001`): a digest of digests. Merging rewrites the stack, so it costs one cache
 re-read from the merge point; the thresholds keep that rare (about one merge per ten folds at defaults).
+
+## Replacing compaction
+
+When FreeHand is about to compact (its threshold is crossed and `force` is false), the `before_compaction` hook is
+asked first. If Fold has something to fold, `compaction_decision()` returns the directive: the harness appends it
+as a note, journals `compaction_deferred`, and lets the request run on the unchanged conversation. The model then
+folds with `fh-fold apply` and the next request carries the shorter context. `compact_vetoes` is counted per
+session, reset on every apply or merge, and after `compact_veto_max` (3) vetoes without a fold the veto stops and
+FreeHand compacts — an overflow (`force=True`) always compacts. A muted or disabled session never vetoes.
+
+Verified live (session `20261220-175458-69430a`, compaction threshold 3,000): `compaction_deferred` at turn 4
+(5,330 tokens vs limit 3,000), the model folded 9 items into B0001, and the two later compactions that did run met
+a transcript with nothing foldable left.
+
+## The Fold panel
+
+Below the composer, on the left, a chip summarises the session: `Fold 3 · 77% ctx left`. Click it for the
+popover:
+
+![The Fold popover open above the chip in the FreeHand web app](docs/fold-panel.png)
+
+- **folds** (and the per-fold budget) · **merges** · gate refusals, in the header
+- **last fold hit** — the cache hit of the request that first carried the new block (e.g. 33%, B0002, 142.0K
+  tokens folded)
+- **missed by fold** — tokens and dollars that request paid beyond its ordinary baseline (median of the 5 calls
+  before the fold), and what the hit was before
+- **hit back after** — calls and turns until the cache returned to its ordinary state
+- **context window** — used / window / left, from `.state/meta.json` and the session config
+- a bar chart of cache hit per call (last 60), the fold call in amber, with a 90% guide line
+
+Everything is read-only and computed by `foldweb.py` from `folds/state.json` and the journal's `model_call` rows.
+Recovery is measured by **tail overhead**, not by hit percentage: the harness rewrites its ~130-token turn note
+after every call, so `cached(k) = input(k−1) − overhead(k)`. The cache has recovered when that overhead is back to
+ordinary (`max(3 × baseline, baseline + 300, 150)`), or when the hit is within 2 points of the pre-fold baseline.
+A bare hit percentage cannot see this once the context shrinks (12K context, 1K new content reads 86% forever).
+Measured: B0001 and B0002 each recovered in 1 call / 1 turn at an overhead of 130 against an allowance of 430.
+
+The panel calls `/api/workbench/fold?session=<id>`; its 4 s polling stops when the tab is hidden, it follows
+`freehand-session` / `freehand-state` events and hides itself when the session has no data. A FreeHand process
+that started before the add-on was installed needs a restart to register the workbench action (the add-on registry
+is cached per process).
 
 ## Install
 
@@ -82,6 +140,7 @@ Defaults ← `$FOLD_CONFIG` ← add-on `config.json` ← `<session>/folds/config
 | `digest_min_chars` | `120` | shortest digest accepted (unless `--force`) |
 | `digest_target_words` | `[300, 900]` | the size the directive asks the model for |
 | `gate_max_blocks` | `6` | safety valve: after this many consecutive refusals without a fold, let commands through again (`gate_bypass`) |
+| `compact_veto_max` | `3` | consecutive compaction vetoes without a fold before FreeHand's compaction is allowed to run |
 
 ## CLI
 
@@ -123,6 +182,19 @@ within two calls. On a later fold `keep=2` and 3,156 cached tokens — the earli
 `M0001`, then `merge M0001 B0003` → `M0002`. Merge requests show `keep=1` (full re-read from the top) once, then
 95.3% → 97.1% on the next two calls. Merging is the only operation that touches the head of the stack.
 
+**Folding a live session three times** (this one, `20261220-143119-6ce192`, default settings, telemetry read
+back from the panel):
+
+| block | items | folded | digest | fold call | hit vs baseline | extra miss | extra cost | back after |
+|---|---|---|---|---|---|---|---|---|
+| B0001 | 171 | 127,417 tok | 5,461 chars | call 381 · turn 373 | 3.1% vs 98.9% | 60,334 tok | $0.003728 | 1 call / 1 turn (98.1%, overhead 130) |
+| B0002 | 162 | 141,958 tok | 6,869 chars | call 411 · turn 403 | 32.7% vs 99.2% | 6,895 tok | $0.000136 | 1 call / 1 turn (94.6%, overhead 130) |
+| B0003 | 95 | 102,724 tok | 5,262 chars | call 441 · turn 433 | 47.4% vs 97.9% | 5,196 tok | $0.000069 | 1 call / 1 turn (90.2%, overhead 164) |
+
+The first fold is the expensive one (the context fell 165K → 64K, so most of the old prompt was rewritten by
+definition); by the third, the blocks before the new digest were already cached and only 5.2K tokens were paid
+extra. The allowance was 430 tokens of tail overhead in every case.
+
 **Prompt-cache shape probe** (direct API calls, same model/provider, 31,271-token base):
 
 | Shape | input | cached | hit |
@@ -160,13 +232,16 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 
 | File | Purpose |
 |---|---|
-| `addon.json` | manifest: `pre_bash`, `post_turn`, `on_session_start` hooks, `fh-fold` launcher, kind `CLI` |
-| `addon.py` | registration: capability line and `freehand fold` command |
+| `addon.json` | manifest: `pre_bash`, `post_turn`, `on_session_start`, `before_compaction` hooks, `fh-fold` launcher, web assets |
+| `addon.py` | registration: capability line, `freehand fold` command and the `fold` workbench action |
 | `foldlib.py` | the engine: analysis, fold, merge, archive rendering, notices, gate, status (stdlib only) |
 | `fold.py` | `fh-fold` command line |
-| `hook.py` | the three hook entry points (reads the JSON event on stdin) |
+| `hook.py` | the four hook entry points (reads the JSON event on stdin) |
+| `foldweb.py` | Fold telemetry: journal `model_call` rows + fold state → the panel payload (`/api/workbench/fold`) |
+| `web/fold-panel.js` · `.css` | the chip under the composer and its popover |
 | `config.json` | default settings |
-| `tests/test_foldlib.py` | 34 offline tests (no FreeHand, no network) |
+| `tests/test_foldlib.py` · `tests/test_foldweb.py` | 55 offline tests (38 engine + 17 telemetry; no FreeHand, no network) |
+| `patches/freehand-0.1.5-context-fold.patch` | the two core changes: frozen prompt head on resume, `before_compaction` hook |
 | `docs/DESIGN.md` | why the fold is shaped this way |
 | `docs/VERIFICATION.md` | the measurements behind the numbers above |
 
@@ -182,5 +257,10 @@ Run the tests with `python -m unittest discover -s tests` from this folder.
   (~0.0003–0.0005 $ per fold) — far less than a separate summarizer call on the same context would cost.
 - Folding cannot help against a provider that does not pin caches; it only makes the prompt head stable enough to
   hit when the provider does.
+- The prompt head only stays frozen with the core patch above; on unpatched FreeHand a resumed session whose
+  capabilities changed calls `refresh_capabilities` and rewrites `prompt.md` (one full cache miss).
+- The compaction veto needs the patched FreeHand too (the `before_compaction` event does not exist in 0.1.5).
+- Shell-free turns (no bash call) are still folded by the end-of-turn notice, and an attached image message
+  (`freehand see`) counts as a user request, so it moves the fold cut to just after itself.
 
 MIT licensed.

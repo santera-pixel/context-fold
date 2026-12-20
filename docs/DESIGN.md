@@ -100,9 +100,23 @@ Directives must be short: the harness caps a hook's refusal reason at 1,000 char
   (`{"items": [...]}`). FreeHand's `load_transcript_if_edited` adopts the edit before its next request (journal:
   `transcript_edit`, with item counts) and keeps the in-flight turn appended after the edited list. This is the
   same channel the model itself is told it may use.
-- **Frozen system prompt**: the harness re-reads `prompt.md` and rewrites its `<capabilities>` block on session
-  resume when the capability list changes (`refresh_capabilities`). That breaks the prefix at token 0 for one
-  request (measured: 24,000 in, 384 cached). Context Fold cannot prevent this from the add-on side — a core change
-  that appends capability changes as a tail note instead of rewriting `prompt.md` would remove it.
+- **Frozen system prompt**: FreeHand 0.1.5 used to re-read `prompt.md` and rewrite its `<capabilities>` block on
+  session resume when the capability list changed (`refresh_capabilities`), breaking the prefix at token 0 for one
+  request (measured: 24,000 in, 384 cached). `patches/freehand-0.1.5-context-fold.patch` replaces that with
+  `session.capability_update()`: `prompt.md` is never written; the added/removed capability lines are appended to
+  the conversation as a `[harness]` note (`capabilities_note`), the same channel as any other tail change.
+- **Compaction handover**: the same patch adds a `before_compaction` hook event. `compact_context()` asks it
+  (blocking) before compacting; a non-zero exit with text on stderr appends that text as a note, journals
+  `compaction_deferred` and skips compaction for that request. `compact_veto_max` bounds the veto: after that many
+  vetoes without a fold, compaction runs. `force=True` (overflow) never asks the hook. The hook text is the same
+  directive the pre_bash gate uses, so the model's next move is one `fh-fold apply` heredoc.
+- **Telemetry** (`foldweb.py`): read-only, computed from artefacts the harness already writes — `folds/state.json`
+  (block, `at`, items, tokens, digest chars) and `log/journal.jsonl` `model_call` rows (`ts`, `turn`,
+  `input_tokens`, `cached_tokens`, `cost_usd`). A fold's call is the first call with `ts >= at`. Its baseline is
+  the median of the 5 calls before it. **Recovery** is measured by *tail overhead*: `overhead(k) = input(k−1) −
+  cached(k)`, which is ~130 tokens in a steady session because the harness rewrites its turn note after every
+  call. A bare hit percentage misleads once the context shrinks (12K context with 130-token tail and 500 new
+  tokens reads 86% forever), so recovery = first call where `overhead <= max(3×base_tail, base_tail+300, 150)` or
+  the hit is within 2 points of the baseline, not counting the call of a later fold.
 - **Tool definitions** are part of the prefix too; the capability line only adds text to the prompt once at session
   start.

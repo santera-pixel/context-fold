@@ -17,8 +17,18 @@ CAPABILITY = (
 )
 
 
+def _fold_panel(data) -> object:
+    """The Fold panel under the composer: folds, the last fold's cache hit / miss / recovery, context remaining."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import foldweb
+    return foldweb.panel(str(data.get("session") or ""))
+
+
 def register(api) -> None:
     api.capability_line(lambda: CAPABILITY)
+    api.workbench_action("fold", _fold_panel)
 
     def cli(argv: list[str]) -> int:
         here = str(Path(__file__).resolve().parent)

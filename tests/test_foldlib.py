@@ -428,3 +428,40 @@ class TestGateSafetyValve(SessionCase):
         fl.apply_fold(self.dir, digest=DIGEST, cfg=cfg, at="T1")
         self.write(self.items() + turn("b") * 4 + [user("later")])
         self.assertIsNotNone(fl.gate_decision(self.dir, "ls", cfg=cfg))         # blocked again after the fold reset it
+
+
+class TestCompactionHandover(SessionCase):
+    def _due(self):
+        self.write(turn("a") * 4 + [user("now"), assistant("ok")])
+        return dict(self.cfg, budget_tokens=300, compact_veto_max=2)
+
+    def test_veto_returns_directive_and_counts(self):
+        cfg = self._due()
+        note = fl.compaction_decision(self.dir, cfg=cfg)
+        self.assertIsNotNone(note)
+        self.assertIn("compaction was deferred", note)
+        self.assertIn("fh-fold apply <<'FOLDDIGEST'", note)
+        self.assertIn("block B0001", note)
+        self.assertLessEqual(len(note), 1000)
+        self.assertEqual(fl.load_state(self.dir)["compact_vetoes"], 1)
+
+    def test_veto_stops_at_cap(self):
+        cfg = self._due()
+        self.assertIsNotNone(fl.compaction_decision(self.dir, cfg=cfg))
+        self.assertIsNotNone(fl.compaction_decision(self.dir, cfg=cfg))
+        self.assertIsNone(fl.compaction_decision(self.dir, cfg=cfg))
+
+    def test_veto_yields_when_muted_or_nothing_to_fold(self):
+        cfg = self._due()
+        fl.set_disabled(self.dir, True)
+        self.assertIsNone(fl.compaction_decision(self.dir, cfg=cfg))
+        fl.set_disabled(self.dir, False)
+        self.write([user("only a request")])
+        self.assertIsNone(fl.compaction_decision(self.dir, cfg=cfg))
+
+    def test_fold_resets_veto_count(self):
+        cfg = self._due()
+        fl.compaction_decision(self.dir, cfg=cfg)
+        fl.compaction_decision(self.dir, cfg=cfg)
+        fl.apply_fold(self.dir, digest=DIGEST, cfg=cfg, at="T1")
+        self.assertEqual(fl.load_state(self.dir)["compact_vetoes"], 0)

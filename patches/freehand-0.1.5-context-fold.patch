@@ -1,0 +1,126 @@
+--- a/freehand/session.py
++++ b/freehand/session.py
+@@ -1211,6 +1211,41 @@
+     return True
+ 
+ 
++def capability_update(d: Path, cwd: Path, project: bool = True) -> str | None:
++    """What changed in this installation's capabilities since the session began, as a note to append to the
++    conversation. prompt.md is left untouched: it is the head of every request, and rewriting it would invalidate
++    the provider's prompt cache from the first token. None when nothing the model needs told changed."""
++    p = d / "prompt.md"
++    try:
++        text = p.read_text(encoding="utf-8", errors="replace")
++    except OSError:
++        return None
++    fresh = capabilities(cwd, project).strip()
++    start, end = text.find("<capabilities>"), text.find("</capabilities>")
++    old = text[start:end + len("</capabilities>")] if start >= 0 and end > start else ""
++    if not old:
++        if not fresh:
++            return None
++        return ("[harness] this session's system prompt was written before capabilities existed. What this "
++                "installation has beyond bash, as of now:" + chr(10) + fresh)
++    if fresh == old:
++        return None
++    old_lines = [l.strip() for l in old.splitlines() if l.strip().startswith("- ")]
++    new_lines = [l.strip() for l in fresh.splitlines() if l.strip().startswith("- ")]
++    added = [l for l in new_lines if l not in old_lines]
++    removed = [l for l in old_lines if l not in new_lines]
++    if not added and not removed:
++        return None
++    parts = ["[harness] capabilities changed since this session's system prompt was written; the prompt itself "
++             "is kept frozen so the prompt cache stays valid."]
++    if added:
++        parts.append("Now available:" + chr(10) + chr(10).join(added))
++    if removed:
++        parts.append("No longer listed:" + chr(10) + chr(10).join(removed))
++    parts.append("Full reference on disk: " + str(auth.home() / "CAPABILITIES.md") + ".")
++    return chr(10).join(parts)
++
++
+ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
+                   mcp_names: list[str] | None = None) -> str:
+     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
+--- a/freehand/ui.py
++++ b/freehand/ui.py
+@@ -1338,8 +1338,12 @@
+         self.agent.steerable = True                # someone types here: a message can steer a running response
+         hooks.attach(self.agent, session_dir, self.cwd)
+         self.resumed = bool(self.agent.start())
+-        if self.resumed and session.refresh_capabilities(session_dir, self.cwd):
+-            self.agent.load_prompt()     # a module installed since this session began
++        if self.resumed:
++            note = session.capability_update(session_dir, self.cwd)   # a tail note: the prompt stays frozen (cache)
++            if note:
++                self.agent.append_note(note)
++                self.agent.save_transcript()
++                self.agent.journal("capabilities_note", chars=len(note))
+         self.fresh = not self.resumed or not self.agent.items
+         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
+         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
+--- a/freehand/control.py
++++ b/freehand/control.py
+@@ -198,8 +198,12 @@
+         self.agent.steerable = True                # someone types here: a message can steer a running response
+         hooks.attach(self.agent, session_dir, cwd)
+         resumed = bool(self.agent.start())
+-        if resumed and session.refresh_capabilities(session_dir, cwd):
+-            self.agent.load_prompt()     # a module installed since this session began
++        if resumed:
++            note = session.capability_update(session_dir, cwd)   # a tail note: the prompt stays frozen (cache)
++            if note:
++                self.agent.append_note(note)
++                self.agent.save_transcript()
++                self.agent.journal("capabilities_note", chars=len(note))
+         self.fresh = not resumed or not self.agent.items
+         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
+         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
+--- a/freehand/hooks.py
++++ b/freehand/hooks.py
+@@ -23,7 +23,7 @@
+ from freehand import session
+ from freehand.runtime import osutil
+ 
+-EVENTS = ("on_session_start", "pre_bash", "post_bash", "post_turn")
++EVENTS = ("on_session_start", "pre_bash", "post_bash", "post_turn", "before_compaction")
+ DEFAULT_TIMEOUT_S = 15.0
+ MAX_TIMEOUT_S = 120.0
+ 
+@@ -137,6 +137,13 @@
+         run_event("post_bash", {"session": sid, "cwd": str(cwd), "command": command, "exit_code": exit_code,
+                                 "duration_s": round(duration_s, 3)}, cwd=cwd, blocking=False)
+ 
++    def before_compaction(tokens: int, limit: int) -> str | None:
++        # Blocking: a non-zero exit vetoes this compaction and its text is appended to the conversation as a note,
++        # so a hook that manages context itself (Context Fold) can tell the model what to do instead.
++        return run_event("before_compaction", {"session": sid, "cwd": str(cwd), "tokens": tokens, "limit": limit},
++                         cwd=cwd, blocking=True)
++
+     agent.pre_bash_hook = pre_bash
+     agent.post_bash_hook = post_bash
++    agent.before_compaction_hook = before_compaction
+     run_event("on_session_start", {"session": sid, "cwd": str(cwd)}, cwd=cwd, blocking=False)
+--- a/freehand/runtime/agent.py
++++ b/freehand/runtime/agent.py
+@@ -1456,6 +1456,20 @@
+         limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
+         if not force and (limit is None or before <= limit):
+             return False
++        if not force:
++            hook = getattr(self, "before_compaction_hook", None)
++            if hook is not None:
++                try:
++                    note = hook(before, limit)
++                except Exception:  # noqa: BLE001 - a broken hook must never stop compaction
++                    note = None
++                if note:
++                    # A hook that handles context reduction itself: keep the transcript, tell the model what to do
++                    # instead, and let this turn's call run on the unchanged conversation.
++                    self.append_note(note)
++                    self.save_transcript()
++                    self.journal("compaction_deferred", tokens=before, limit=limit, note_chars=len(note))
++                    return False
+         prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
+         if prepared is None:
+             return False

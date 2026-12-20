@@ -37,6 +37,7 @@ DEFAULTS: dict[str, Any] = {
     "digest_min_chars": 120,
     "digest_target_words": [300, 900],
     "gate_max_blocks": 6,
+    "compact_veto_max": 3,
 }
 
 
@@ -437,6 +438,7 @@ def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = N
         state = load_state(session_dir)
         state["folds"] = list(state.get("folds") or []) + [stats]
         state["gate_streak"] = 0
+        state["compact_vetoes"] = 0
         state["last_nudge_tokens"] = 0
         save_state(session_dir, state)
     receipt = fold_receipt(stats, an, dry_run=dry_run, archive_abs=archive_abs.as_posix(), cfg=cfg,
@@ -590,6 +592,7 @@ def merge_blocks(session_dir: Path, ids: Sequence[str], *, digest: str, cfg: dic
         state = load_state(session_dir)
         state["merges"] = list(state.get("merges") or []) + [stats]
         state["gate_streak"] = 0
+        state["compact_vetoes"] = 0
         save_state(session_dir, state)
     receipt = (f"{'DRY RUN — nothing written. ' if dry_run else ''}merged blocks {', '.join(ids)} into {mid}: "
                f"~{fmt_k(tokens)} tokens of digests replaced by a {len(digest)}-char digest. "
@@ -774,6 +777,49 @@ def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None
     if fold_ready:
         return gate_text(session_dir, an, cfg, state)
     return merge_text(session_dir, an, cfg, merge_ids or [], blocked=True)
+
+
+def compaction_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any]) -> str:
+    """The note the harness appends when it defers a compaction to Context Fold (the before_compaction hook)."""
+    first, last = an.foldable[0], an.foldable[-1]
+    bid = an.next_id
+    return (
+        f"[harness] context compaction was deferred: Context Fold handles this session's context. "
+        f"~{fmt_k(an.foldable_tokens)} tokens of finished turns (transcript items {first}–{last}) are over the fold "
+        f"budget and must be folded. Your very next tool call must be this bash command (one call):\n\n"
+        f"fh-fold apply <<'FOLDDIGEST'\n"
+        f"<{_span_spec(first, last)}>\n"
+        f"FOLDDIGEST\n\n"
+        f"fh-fold archives those items to {FOLDS_DIRNAME}/{bid}.md (searchable) and replaces them with your digest as "
+        f"block {bid}. After its receipt, carry on with the user's request."
+    )
+
+
+def compaction_decision(session_dir: Path, *, cfg: dict[str, Any] | None = None) -> str | None:
+    """The before_compaction decision: the note to append (which vetoes this compaction) when Context Fold can take
+    over, else None so the harness compacts as it always did."""
+    session_dir = Path(session_dir)
+    cfg = cfg or load_config(session_dir)
+    if not cfg.get("enabled", True) or disabled(session_dir):
+        return None
+    try:
+        _, items = load_transcript(transcript_path(session_dir))
+    except (OSError, FoldError, ValueError):
+        return None
+    an = analyze(items, cfg)
+    if an.cut is None or not an.foldable or an.foldable_tokens < int(cfg.get("min_fold_tokens") or 0):
+        return None                      # nothing worth folding: let compaction do its job
+    state = load_state(session_dir)
+    cap = int(cfg.get("compact_veto_max") or 0)
+    if cap and int(state.get("compact_vetoes") or 0) >= cap:
+        return None                      # the model did not fold: stop deferring, compaction is the safety net again
+    state["compact_vetoes"] = int(state.get("compact_vetoes") or 0) + 1
+    state["last_compact_veto_at"] = utcnow()
+    try:
+        save_state(session_dir, state)
+    except OSError:
+        pass
+    return compaction_text(session_dir, an, cfg, state)
 
 
 def maybe_nudge(session_dir: Path, *, cfg: dict[str, Any] | None = None, event: str = "") -> str | None:

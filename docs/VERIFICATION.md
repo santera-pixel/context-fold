@@ -161,10 +161,44 @@ at the head), then 95%+ again.
 - The FreeHand journal shows the harness adopting each edit: `transcript_edit` entries with the item counts it read
   and the items of the current turn it kept.
 
+## 7. Live session folding three times + compaction handover + panel UI
+
+**Session `20261220-143119-6ce192`** (this session, default settings, 0.3.x add-on with the core patch; numbers read
+back from `foldweb.panel`):
+
+| block | items | folded | digest | fold call | hit vs baseline | extra miss | extra cost | recovered |
+|---|---|---|---|---|---|---|---|---|
+| B0001 | 171 | 127,417 tok | 5,461 chars | call 381 · turn 373 | 3.1% vs 98.9% | 60,334 tok | $0.003728 | 1 call / 1 turn, hit 98.1%, overhead 130 |
+| B0002 | 162 | 141,958 tok | 6,869 chars | call 411 · turn 403 | 32.7% vs 99.2% | 6,895 tok | $0.000136 | 1 call / 1 turn, hit 94.6%, overhead 130 |
+| B0003 | 95 | 102,724 tok | 5,262 chars | call 441 · turn 433 | 47.4% vs 97.9% | 5,196 tok | $0.000069 | 1 call / 1 turn, hit 90.2%, overhead 164 |
+
+Tail allowance in all three: 430 tokens. Context after B0001: 165K → 64K; after B0003: 48.2K used of 256K (81.2%
+left). Every `verify_items` check passed.
+
+**Compaction handover** (session `20261220-175458-69430a`, `compaction: {enabled: true, threshold_tokens: 3000,
+reserve_tokens: 16384, keep_recent_tokens: 1000}`): journal `compaction_deferred {turn: 4, tokens: 5330,
+limit: 3000, note_chars: 592}`, then a `transcript_edit` 11 → 3 items, the model folded 9 items into B0001 (812
+chars); the two later compactions that did run (`compaction_failed`, "summary would not reduce the context") met
+nothing foldable. `compact_vetoes` reset on every apply/merge.
+
+**Fold panel** (foldweb + `web/fold-panel.js`): panel payload matched the journal row for row. Headless Chrome over
+the throwaway `freehand web --port 8791` with the session hash: chip `Fold 2 · 77% ctx left` at [398, 810, 135,
+23] directly under the composer (composer [392, 710, 760, 94]); click → popover [398, 452, 336, 344] reading
+"2 folds · 2 gate blocks | folds 2 budget 12.0K tok | last fold hit 33% B0002 · 142.0K tok folded | missed by fold
+6.9K tok +$0.0001 · was 99.2% hit | hit back after 1 turn 1 call after the fold | context window 58.0K / 256.0K ·
+198.0K left (77%) | call 390 … call 437 | 90%", 48 chart bars with the fold call in amber; Escape and an outside
+pointerdown both hide it. Two bugs found and fixed on the way: the root was visible before data (`[hidden]` lost to
+`#cf-panel{display:flex}`; now `root.hidden` + `#cf-panel[hidden]{display:none}`), and a null context window drew
+"— ctx left" (now the percentage is omitted). Screenshots: `C:/Users/Santera/AppData/Local/Temp/cfpop-open.png`.
+
+**Tests**: 55 offline (38 engine + 17 `test_foldweb.py`: baseline/extra miss by median, recovery by tail overhead
+when the hit cannot reach baseline, provider blip not counted as recovery, pending vs never-recovered, fold after
+last call, stop at the next fold, series cap and fold marks, null window, muted/no state, unknown session).
+
 ## 7. Reproduce
 
 ```bash
-# the offline suite (34 tests, no network):
+# the offline suite (55 tests, no network):
 python -m unittest discover -s tests
 
 # fold status for a session:

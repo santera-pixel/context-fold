@@ -39,6 +39,19 @@ def main(argv: list[str] | None = None) -> int:
     session_dir = fl.freehand_home() / "sessions" / name
     if not session_dir.is_dir():
         return 0
+    if event == "before_compaction":
+        try:
+            note = fl.compaction_decision(session_dir)
+        except Exception:  # noqa: BLE001 - never break compaction over a broken fold
+            return 0
+        if note:
+            try:
+                sys.stderr.write(note)
+                sys.stderr.flush()
+            except OSError:
+                pass
+            return 3
+        return 0
     if event == "pre_bash":
         try:
             reason = fl.gate_decision(session_dir, str(payload.get("command") or ""))
