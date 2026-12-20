@@ -289,3 +289,12 @@ Reproduce: `fh-fold selftest` (PASS), `python -m unittest discover -s tests` (88
 - Alarms: gate refusal, TTL bypass, cap bypass, nudge and compaction defer each append one row with the expected kind; the list is capped at 100; `alarms_summary` counts; `status_data` / `status_text` carry alarms and a health line only when unhealthy.
 - Panel: `history` is chronological (fold and merge rows, baseline hit carried from `fold_stats`) and capped at 20; `alarms` total / by_kind / last; `health`; an old state without alarms still panels.
 - Live on session `20261220-143119-6ce192`: `fh-fold find "gate_since" --context 1 --limit 2` returned truncated hits in `folds/B0016.md` with item bars, context and the footer; `fh-fold verify` → OK, 7 blocks (M0002, B0015–B0020), all archive/raw/restorable yes, no warnings; the `/api/workbench/fold` payload carried 20 history rows ending with B0020 (hit 65.6, recovered in 1 call), one `gate` alarm and `health ok`.
+
+## 13. Release candidate 0.9.0: id reuse fix, soak, CI, install from URL
+
+- Offline: `python -m unittest discover -s tests` → 165 tests OK (161 before + 4 in `tests/test_soak.py`: `TestIdReuse` ×3, `TestSoakTool` ×1).
+- Soak tool found the id-reuse defect on its first long run: seed 20261220, cycle 75, after `fold B0001 → restore B0001 → fold B0001` (same id reused, `folds/B0001.md` and `.json` overwritten) 362 of the markers written so far were gone from the transcript, the archives and the raw copies. After the `used_ids()` fix the same seed runs 150 cycles clean (878 markers, 54 folds, 8 merges, 37 restores, 20 undos, 30 verifies, all restored at the end); six more seeds (1, 2, 3, 7, 99, 424242) at 60 cycles each run clean as well.
+- Default soak run (seed 20261220, 60 cycles, 3.4 s): 585 items at the end, 401 markers all back in the transcript after `restore_all`, 395 markers seen in an archive, folds 23, merges 5, restores 10, undos 10, verifies 12, `find` probes 12, `verify` ok with no warnings every time, panel payload ok every time.
+- `tests/test_soak.py`: fold after restore gets B0002 and the B0001 archive and raw copy stay byte-identical and `find` still reaches them; merge after undo gets M0002 with the M0001 archive untouched; `used_ids`, `next_fold_id` and `status.next_block`; the soak tool returns 0 through `main(["--cycles", "12", "--seed", "5"])`.
+- CI: `.github/workflows/ci.yml` (3 OS × 4 Python versions: unit suite + 40-cycle soak). Result on GitHub Actions: PENDING_CI.
+- Install from URL: PENDING_INSTALL.

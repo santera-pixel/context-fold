@@ -13,5 +13,10 @@
   ],
   "gate_max_blocks": 6,
   "compact_veto_max": 3,
-  "auto_index": true
+  "auto_index": true,
+  "proactive_pct": 85,
+  "proactive_cap_pct": 30,
+  "context_window": 0,
+  "gate_allow": [],
+  "gate_ttl_s": 300
 }

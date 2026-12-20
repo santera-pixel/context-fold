@@ -2,6 +2,9 @@
 
 Cache-preserving context folding for long FreeHand sessions.
 
+Repository: <https://github.com/santera-pixel/context-fold> · CI: [tests workflow](https://github.com/santera-pixel/context-fold/actions) ·
+Changes: [CHANGELOG.md](CHANGELOG.md) · License: MIT
+
 A FreeHand transcript is only ever appended to (`keep + add`), which is what makes the provider's prompt cache pay
 off: every request repeats the previous one word for word and only the new tail is read at full price. Compaction
 throws that away — it rewrites the prompt from the top, so the whole context re-reads at full price and the summary
@@ -154,14 +157,21 @@ is cached per process).
 
 ## Install
 
-Copy this folder to `~/.freehand/addons/context-fold`, then:
+Install from the public repository (git is all it needs — no pip, no build step):
 
 ```
+freehand addons install https://github.com/santera-pixel/context-fold
 freehand addons doctor context-fold
-freehand addons reload            # or restart FreeHand
 fh-fold config                    # shows the resolved settings
 fh-fold selftest                  # checks the runtime bridge on this FreeHand (expect: PASS, integration runtime)
 ```
+
+`freehand addons install <url>` shallow-clones the repository into `~/.freehand/addons/context-fold`, reloads the
+add-ons and writes the `fh-fold` launcher. Update later with `freehand addons update context-fold`; remove it with
+`freehand addons remove context-fold` (the `folds/` folders of your sessions stay where they are).
+
+Without git, copy this folder to `~/.freehand/addons/context-fold`, run `freehand addons doctor context-fold`, then
+restart FreeHand (any `freehand` command also reloads the add-ons at start-up).
 
 Only the Python standard library is used. `fh-fold` is written as a launcher into `~/.freehand/bin` by the add-on
 system, which is on `PATH` inside FreeHand's bash tool.
@@ -342,7 +352,13 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 | `foldweb.py` | Fold telemetry: journal `model_call` rows + fold state → the panel payload (`/api/workbench/fold`) |
 | `web/fold-panel.js` · `.css` | the chip under the composer and its popover |
 | `config.json` | default settings |
-| `tests/test_foldlib.py` · `tests/test_foldweb.py` · `tests/test_index.py` | 67 offline tests (38 engine + 17 telemetry + 12 fold index; no FreeHand, no network) |
+| `tools/soak.py` | seeded randomized soak test: random folds/merges/restores/undos, marker conservation, splice exactness, verify/panel invariants |
+| `.github/workflows/ci.yml` | CI: unit suite + 40-cycle soak on Ubuntu, Windows, macOS × Python 3.10–3.13 |
+| `CHANGELOG.md` | release notes, 0.2.0 → 0.9.0 |
+| `tests/test_foldlib.py` · `tests/test_foldweb.py` · `tests/test_index.py` | engine, telemetry and fold-index tests (no FreeHand, no network) |
+| `tests/test_recall.py` | 23 tests: `find`, `verify`, alarms, `find`/`verify` CLI |
+| `tests/test_hook.py` | 5 tests: hook entry points fail open, gate refusal payload, import without fh-fold |
+| `tests/test_soak.py` | 4 tests: ids are never reused after restore/undo, `used_ids`, soak tool runs clean |
 | `tests/test_restore.py` | 24 tests: fold/merge round trip exact, restore inside (nested) merges, undo chain + stale-history fallback, no/corrupt raw copy, crash simulations, lock exclusion, concurrent apply, status `can_undo` |
 | `tests/test_corebridge.py` | 21 bridge tests: 19 with stand-in modules, 2 against the real installed FreeHand (registry installs the wrappers; `hooks.attach` + `Agent.compact_context` run the real hook subprocess on a temp session) |
 | `patches/freehand-0.1.5-context-fold.patch` | optional: the same three core changes as a file patch (frozen prompt head on resume, `before_compaction` hook, compaction deferral) |
@@ -350,6 +366,26 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 | `docs/VERIFICATION.md` | the measurements behind the numbers above |
 
 Run the tests with `python -m unittest discover -s tests` from this folder.
+
+## Release, CI and the soak (0.9.0)
+
+- **Public repository**: <https://github.com/santera-pixel/context-fold>, tags `v0.2.0` … `v0.9.0`, release notes in
+  [CHANGELOG.md](CHANGELOG.md). Install and update go through `freehand addons install <url>` and
+  `freehand addons update context-fold`.
+- **CI** (`.github/workflows/ci.yml`): every push and pull request runs the unit suite
+  (`python -m unittest discover -s tests -v`) and a 40-cycle seeded soak on Ubuntu, Windows and macOS with Python
+  3.10–3.13. Everything is standard library, so there is no install step; the two live-bridge tests skip themselves
+  where the `freehand` package is not importable.
+- **Soak** (`tools/soak.py`, standard library): a seeded synthetic session driven through random exchanges, folds,
+  merges, restores and undos. Every few steps it checks that no written marker was lost (transcript, `folds/*.md` or
+  `folds/*.json`), that `verify` is ok with no warnings, that `block_health` is ok, that `status` and the panel
+  payload build, that fold / merge / restore / undo splice the transcript exactly, and that `find` reaches markers
+  that live only in an archive; at the end it restores every block and checks that every marker is back in the
+  transcript. `python tools/soak.py` (60 cycles, about 3 s, seed 20261220); options `--cycles N`, `--seed S`,
+  `--keep`, `--verbose`; exit 1 on any violation.
+- **Found by the soak**: block ids used to be reused after a restore or undo, so folding again overwrote the old
+  archive and raw copy. `used_ids()` now takes the next id from the transcript plus every block recorded in
+  `folds/state.json`, so B0001 or M0001 is never issued twice in a session.
 
 ## Known limits
 

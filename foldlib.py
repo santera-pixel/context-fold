@@ -270,6 +270,61 @@ def analyze(items: Sequence[dict[str, Any]], cfg: dict[str, Any] | None = None) 
     )
 
 
+_BID_RE = re.compile(r"^([BM])([0-9]+)$")
+
+
+def used_ids(session_dir: Path, items: Iterable[dict[str, Any]] = ()) -> dict[str, int]:
+    """Highest B/M number ever used in this session: visible blocks plus state (folds, merges, history). Ids are
+    never reused, so a restored block's archive and raw copy stay intact (0.9.0). Files in folds/ are not counted:
+    a fold that crashed before the transcript write leaves an orphan pair that the retry overwrites with the same id."""
+    top = {"B": 0, "M": 0}
+
+    def bump(bid: Any) -> None:
+        m = _BID_RE.match(str(bid or "").strip().upper())
+        if m:
+            top[m.group(1)] = max(top[m.group(1)], int(m.group(2)))
+
+    for it in items or ():
+        if is_block(it):
+            bump(block_id(it))
+    state = load_state(session_dir)
+    for f in state.get("folds") or []:
+        if isinstance(f, dict):
+            bump(f.get("block"))
+    for mg in state.get("merges") or []:
+        if isinstance(mg, dict):
+            bump(mg.get("block"))
+            for b in mg.get("merged") or []:
+                bump(b)
+    for h in state.get("history") or []:
+        if isinstance(h, dict):
+            bump(h.get("block"))
+            for key in ("restored", "expanded", "merged"):
+                v = h.get(key)
+                if isinstance(v, (list, tuple)):
+                    for b in v:
+                        bump(b)
+    return top
+
+
+def next_fold_id(session_dir: Path, items: Sequence[dict[str, Any]] | None = None,
+                 an: Analysis | None = None) -> str:
+    """The next fold block id: never a B id that was used before in this session."""
+    if items is None:
+        items = load_transcript(transcript_path(session_dir))[1]
+    an = an or analyze(items, load_config(session_dir))
+    return f"B{max(an.next_num, used_ids(session_dir, items)['B'] + 1):04d}"
+
+
+def next_merge_id(session_dir: Path, items: Sequence[dict[str, Any]] | None = None) -> str:
+    """The next merge block id: never an M id that was used before in this session."""
+    if items is None:
+        items = load_transcript(transcript_path(session_dir))[1]
+    nums = [int(block_id(it)[1:]) for it in items
+            if is_block(it) and block_id(it)[0] == "M" and block_id(it)[1:].isdigit()]
+    return f"M{max((max(nums) + 1) if nums else 1, used_ids(session_dir, items)['M'] + 1):04d}"
+
+
 def verify_split(items: Sequence[dict[str, Any]], cut: int) -> list[str]:
     """Errors that would make a fold at *cut* produce an invalid conversation."""
     errs: list[str] = []
@@ -675,7 +730,7 @@ def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = N
         raise FoldError("refusing to fold: " + "; ".join(errs))
     digest = check_digest(digest, cfg, an, force)
     at = at or utcnow()
-    bid = an.next_id
+    bid = next_fold_id(session_dir, items, an)
     archive_rel = f"{FOLDS_DIRNAME}/{bid}.md"
     archive_abs = session_dir / archive_rel
     header = block_header(bid, an, at, archive_abs.as_posix())
@@ -835,8 +890,7 @@ def merge_blocks(session_dir: Path, ids: Sequence[str], *, digest: str, cfg: dic
     tokens = est_tokens(chars, cfg)
     digest = check_digest(digest, cfg, None, force)
     at = at or utcnow()
-    m_nums = [int(b[1:]) for b in positions if b.startswith("M")]
-    mid = f"M{(max(m_nums) + 1) if m_nums else 1:04d}"
+    mid = next_merge_id(session_dir, items)
     archive_rel = f"{FOLDS_DIRNAME}/{mid}.md"
     archive_abs = session_dir / archive_rel
     lines = [f"# Context Fold merge archive {mid} · session {session_dir.name} · {at}",
@@ -1171,7 +1225,7 @@ def nudge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict
     end of the conversation (the position it acts on) and folds before starting the next request."""
     first, last = an.foldable[0], an.foldable[-1]
     budget = int(cfg.get("budget_tokens") or 0)
-    bid = an.next_id
+    bid = next_fold_id(session_dir, None, an)
     archive_rel = f"{FOLDS_DIRNAME}/{bid}.md"
     why = reason or f"over the fold budget ({fmt_k(budget)})"
     return (
@@ -1196,7 +1250,7 @@ def gate_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[
     """The pre_bash refusal: short enough for the harness's 1000-char hook reason. It is the tool result the model
     reads right after its blocked command, the position it acts on."""
     first, last = an.foldable[0], an.foldable[-1]
-    bid = an.next_id
+    bid = next_fold_id(session_dir, None, an)
     why = reason or f"over the fold budget ({fmt_k(int(cfg.get('budget_tokens') or 0))})"
     return (
         f"context fold due: your command was NOT run. ~{fmt_k(an.foldable_tokens)} tokens of finished turns "
@@ -1354,7 +1408,7 @@ def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None
 def compaction_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any], reason: str = "") -> str:
     """The note the harness appends when it defers a compaction to Context Fold (the before_compaction hook)."""
     first, last = an.foldable[0], an.foldable[-1]
-    bid = an.next_id
+    bid = next_fold_id(session_dir, None, an)
     why = reason or f"over the fold budget ({fmt_k(int(cfg.get('budget_tokens') or 0))})"
     return (
         f"[harness] context compaction was deferred: Context Fold handles this session's context. "
@@ -1766,7 +1820,7 @@ def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[st
         "context_used_tokens": usage[0], "context_window_tokens": usage[1],
         "nudge_due": nudge_due(an, cfg, state, due),
         "alarms": alarms_summary(state), "health": block_health(session_dir),
-        "next_block": an.next_id, "can_undo": undo_candidate(session_dir, items),
+        "next_block": next_fold_id(session_dir, items, an), "can_undo": undo_candidate(session_dir, items),
         "archive_dir": (session_dir / FOLDS_DIRNAME).as_posix(), "state": state,
         "config": cfg,
     }
