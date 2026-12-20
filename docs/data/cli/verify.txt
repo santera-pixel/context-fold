@@ -1,0 +1,15 @@
+$ fh-fold verify
+fh-fold verify: OK · 7 block(s) checked · session 20261220-143119-6ce192
+  M0004: digest ok · archive ok · raw ok · restorable yes · state merge
+  B0027: digest ok · archive ok · raw ok · restorable yes · state fold · facts 11/21  warnings
+      warning: digest does not mention 10 of 21 index fact(s): folds/B0026.md; C:/Users/Santera/.freehand/sessions/20261220-143119-6ce19…; folds/state.json (+7 more)
+  B0028: digest ok · archive ok · raw ok · restorable yes · state fold · facts 12/20  warnings
+      warning: digest does not mention 8 of 20 index fact(s): folds/B0016.md; yes/no; folds/state.json (+5 more)
+  B0029: digest ok · archive ok · raw ok · restorable yes · state fold · facts 7/18  warnings
+      warning: digest does not mention 11 of 18 index fact(s): folds/B0028.md; C:/Users/Santera/.freehand/sessions/20261220-143119-6ce19…; folds/B0026.md (+8 more)
+  B0030: digest ok · archive ok · raw ok · restorable yes · state fold · facts 9/21  warnings
+      warning: digest does not mention 12 of 21 index fact(s): paths/ids/numbers; folds/B0029.md; C:/Users/Santera/.freehand/sessions/20261220-143119-6ce19… (+9 more)
+  B0031: digest ok · archive ok · raw ok · restorable yes · state fold · facts 7/11  warnings
+      warning: digest does not mention 4 of 11 index fact(s): folds/B0030.md; C:/Users/Santera/.freehand/sessions/20261220-143119-6ce19…; D:\\New (+1 more)
+  B0032: digest ok · archive ok · raw ok · restorable yes · state fold · facts 11/21  warnings
+      warning: digest does not mention 10 of 21 index fact(s): paths/ids/numbers; s://github.com/santera-pixel/context-fold/actions/workflo…; mouse/keyboard (+7 more)

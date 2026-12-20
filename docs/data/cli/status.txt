@@ -1,0 +1,13 @@
+$ fh-fold status
+context-fold · session 20261220-143119-6ce192 · enabled
+transcript: 61 items · 741,205 chars ≈ 185.3K tokens est.
+foldable span: empty (everything before the current request is already fold blocks)
+kept raw: items 7–60 (the current exchange) · ~171.8K tokens est.
+blocks: M0004@item0, B0027@item1, B0028@item2, B0029@item3, B0030@item4, B0031@item5, B0032@item6 · stack ~13.5K tokens
+undo: fh-fold undo restores B0032 (raw copy on disk)
+integration: runtime · FreeHand 0.1.5
+next block: B0033 · archive dir: C:/Users/Santera/.freehand/sessions/20261220-143119-6ce192/folds
+last fold B0032: its call hit 67.9% vs 91.7% baseline · extra miss 4978 tok · +$0.000344 · back after 1 call(s) / 1 turn(s) (hit 87.7%, overhead 130 <= allow 430)
+context window: 42.0K / 256.0K tokens used · 83.6% left
+alarms: 15 (15 gate) · last 2026-12-20T20:38:05Z gate: over the fold budget (12.0K)
+nudges so far: 0 · folds: 32 · merges: 4 · gate blocks: 35

@@ -130,7 +130,7 @@ Whichever add-on loads first creates `#fh-rail` right after the composer and the
 height when a chip hides, so the composer never moves. Session changes are followed through `freehand-session` and
 `freehand-state`, so *New conversation* clears the chip.) Click it for the popover:
 
-![The Fold popover open above the chip in the FreeHand web app](docs/fold-panel.png)
+![The Fold popover open above the chip in the FreeHand web app](docs/images/fold-panel.png)
 
 - **folds** (and the per-fold budget) · **merges** · gate refusals, in the header
 - **last fold hit** — the cache hit of the request that first carried the new block (e.g. 33%, B0002, 142.0K
@@ -139,6 +139,8 @@ height when a chip hides, so the composer never moves. Session changes are follo
   before the fold), and what the hit was before
 - **hit back after** — calls and turns until the cache returned to its ordinary state
 - **context window** — used / window / left, from `.state/meta.json` and the session config
+- **cache** — warm / cool / cold state, hit rate, and calls since the last call
+- **savings** — tokens folded, tokens the live stack holds, tokens saved and their share of folded, and the saving against a compaction estimate
 - **history** — the last 8 folds and merges (newest first): block, tokens folded, hit, calls to recover, time
 - **alarms** — the latest gate refusal, gate bypass, nudge or compaction defer, with counts by kind
 - a health warning when a block's archive or merge raw copy is missing (`fh-fold verify` for details)
@@ -155,6 +157,50 @@ The panel calls `/api/workbench/fold?session=<id>`; its 4 s polling stops when t
 `freehand-session` / `freehand-state` events and hides itself when the session has no data. A FreeHand process
 that started before the add-on was installed needs a restart to register the workbench action (the add-on registry
 is cached per process).
+
+## Screenshots and benchmarks
+
+Real captures from FreeHand 0.1.5 running this add-on on the live session used to build it
+(`20261220-143119-6ce192`: 1,104 model calls over 8.17 hours, 33 folds, 4 merges, model
+`deepseek/deepseek-v4.1-flash-1214` at the `@preset/deep-cheap` preset).
+
+**The Fold popover in the app** — last fold hit, context window, cache state, savings, history and alarms:
+
+![The Fold popover in the FreeHand web app](docs/images/fold-panel.png)
+
+**The CLI** (`fh-fold status`, `fh-fold verify`, `fh-fold selftest`), captured from a real terminal:
+
+| `fh-fold status` | `fh-fold verify` |
+|---|---|
+| ![fh-fold status](docs/images/cli-status.png) | ![fh-fold verify](docs/images/cli-verify.png) |
+| folds, stack, saved tokens, cache hit per call | every block, archive and index checked; fact-coverage warnings listed |
+
+![fh-fold selftest](docs/images/cli-selftest.png)
+
+**With and without the fold.** The without-fold side is a counterfactual built from the session's
+journal: each call's input plus the tokens of every item that was folded before it would still be
+in the prompt. Extra tokens are priced at the fitted cached-input rate, which is generous to the
+without-fold side.
+
+| metric | with Context Fold (measured) | without (counterfactual) |
+|---|---:|---:|
+| input tokens, last call | 32,542 | 2,087,963 |
+| mean input tokens per call | 71,321 | 791,607 |
+| calls over a 256K-token window | 0 | 694 of 1,104 (first at call 411) |
+| cache hit, mean / last call | 90.6% / 93.6% | not modelled |
+| cost of the 1,104 calls | $0.7609 | $1.7882 cached estimate; $30.0854 uncached bound |
+
+![Context size per call, with and without the fold](docs/images/context-with-vs-without.png)
+
+![Cumulative cost, with and without the fold](docs/images/cost-with-vs-without.png)
+
+![Cache hit rate per call; amber marks follow folds](docs/images/cache-hit-per-call.png)
+
+![Where the tokens went: folded raw, digest written, last call with and without fold, compaction estimate](docs/images/savings.png)
+
+Full method, caveats and the raw sheets: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). The sheets are
+in [`docs/data/`](docs/data/): `model-calls.csv` (1,104 rows), `folds.csv` (33 rows),
+`summary.csv` (23 metrics) and the CLI transcripts in `docs/data/cli/`.
 
 ## Install
 
@@ -382,8 +428,11 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 | `web/fold-panel.js` · `.css` | the chip under the composer and its popover |
 | `config.json` | default settings |
 | `tools/soak.py` | seeded randomized soak test: random folds/merges/restores/undos, marker conservation, splice exactness, verify/panel invariants |
+| `tools/session_report.py` | stdlib report: a session's journal + fold state → `model-calls.csv`, `folds.csv`, `summary.csv` (measured vs without-fold estimate) |
+| `tools/make_charts.py` | renders the four with/without charts from `docs/data/` (matplotlib) |
+| `tools/make_cli_images.py` | renders CLI transcripts to PNG cards (Pillow) |
 | `.github/workflows/ci.yml` | CI: unit suite + 40-cycle soak on Ubuntu, Windows, macOS × Python 3.10–3.13 |
-| `CHANGELOG.md` | release notes, 0.2.0 → 0.9.0 |
+| `CHANGELOG.md` | release notes |
 | `tests/test_foldlib.py` · `tests/test_foldweb.py` · `tests/test_index.py` | engine, telemetry and fold-index tests (no FreeHand, no network) |
 | `tests/test_recall.py` | 23 tests: `find`, `verify`, alarms, `find`/`verify` CLI |
 | `tests/test_hook.py` | 5 tests: hook entry points fail open, gate refusal payload, import without fh-fold |
@@ -393,6 +442,9 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 | `patches/freehand-0.1.5-context-fold.patch` | optional: the same three core changes as a file patch (frozen prompt head on resume, `before_compaction` hook, compaction deferral) |
 | `docs/DESIGN.md` | why the fold is shaped this way |
 | `docs/VERIFICATION.md` | the measurements behind the numbers above |
+| `docs/BENCHMARKS.md` | with and without Context Fold: method, headline table, caveats |
+| `docs/data/` | the sheets behind the benchmarks: `model-calls.csv`, `folds.csv`, `summary.csv`, `cli/*.txt` |
+| `docs/images/` | screenshots and charts used in this README: panel, CLI, four with/without charts |
 
 Run the tests with `python -m unittest discover -s tests` from this folder.
 

@@ -1,0 +1,17 @@
+$ fh-fold selftest
+context-fold selftest · PASS
+integration: runtime · FreeHand 0.1.5
+  ok   import freehand
+  ok   add-on loads without error
+  ok   session.refresh_capabilities wrapped
+  ok   hooks.attach wrapped
+  ok   Agent.compact_context wrapped
+  ok   refresh_capabilities is the wrapper
+  ok   hooks.attach is the wrapper
+  ok   Agent.compact_context is the wrapper
+  ok   integration
+  ok   manifest hook events
+  ok   fh-fold on PATH
+  ok   resume keeps prompt.md frozen
+  ok   capability diff delivered as a tail note
+  ok   compaction threshold defers to Fold

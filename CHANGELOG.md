@@ -9,6 +9,21 @@ contract or the CLI; 0.x minors were pre-1.0. Dates are the release date (UTC).
 
 Nothing yet.
 
+## [1.0.2] - 2026-12-20
+
+### Added
+
+- Screenshots in `docs/images/` and embedded in the README under **Screenshots and benchmarks**: the refreshed Fold
+  popover (now with cache state and savings rows), and real terminal captures of `fh-fold status`, `fh-fold verify`
+  and `fh-fold selftest`.
+- `docs/BENCHMARKS.md`: one live session measured with and without the fold (1,104 model calls, 8.17 h, 33 folds):
+  input tokens on the last call 32,542 vs 2,087,963, cost $0.7609 vs $1.7882, with method and caveats.
+- `docs/data/`: the sheets behind the benchmarks — `model-calls.csv`, `folds.csv`, `summary.csv`, and the CLI
+  transcripts in `docs/data/cli/`.
+- `tools/session_report.py` (stdlib: session journal + fold state → the CSV sheets), `tools/make_charts.py`
+  (with/without charts), `tools/make_cli_images.py` (CLI transcript → PNG).
+- README: the Fold panel section now documents the **cache** and **savings** rows.
+
 ## [1.0.1] - 2026-12-20
 
 ### Fixed
