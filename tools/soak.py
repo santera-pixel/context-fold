@@ -56,6 +56,8 @@ class Soak:
         self.archived: list[str] = []
         self.ops: dict[str, int] = {}
         self.failures: list[str] = []
+        self.baseline_warnings: set[str] = set()
+        self.copy_ids: set[str] = set()
 
     # ---- helpers ----------------------------------------------------------------------------------------------- #
     def fail(self, msg: str) -> None:
@@ -134,13 +136,17 @@ class Soak:
 
     def check_verify(self) -> None:
         res = fl.verify_session(self.dir, CFG)
-        if not res["ok"]:
-            self.fail("verify: problems %s" % (res["problems"][:3],))
-        if res["warnings"]:
-            self.fail("verify: warnings %s" % (res["warnings"][:3],))
+        problems = [x for x in res["problems"] if x.split(":", 1)[0] not in self.copy_ids]
+        if problems:
+            self.fail("verify: problems %s" % (problems[:3],))
+        warnings = [w for w in res["warnings"] if w not in self.baseline_warnings
+                    and w.split(":", 1)[0] not in self.copy_ids]
+        if warnings:
+            self.fail("verify: warnings %s" % (warnings[:3],))
         h = fl.block_health(self.dir)
-        if not h["ok"]:
-            self.fail("health: %s" % (h["problems"][:3],))
+        hp = [x for x in h["problems"] if x.split(":", 1)[0] not in self.copy_ids]
+        if hp:
+            self.fail("health: %s" % (hp[:3],))
         st = fl.status_data(self.dir, CFG)
         for key in ("blocks", "foldable_tokens_est", "alarms", "health", "fold_due", "next_block", "can_undo"):
             if key not in st:
@@ -159,9 +165,15 @@ class Soak:
         self.count("verify")
 
     # ---- operations -------------------------------------------------------------------------------------------- #
-    def digest(self, lead: str) -> str:
+    def digest(self, lead: str, facts=None) -> str:
         words = " ".join(self.rng.choice(WORDS) for _ in range(self.rng.randint(12, 45)))
-        return "%s: %s. Decisions: keep %s. Open: %s." % (lead, words, self.rng.choice(WORDS), self.rng.choice(UNI))
+        text = "%s: %s. Decisions: keep %s. Open: %s." % (lead, words, self.rng.choice(WORDS), self.rng.choice(UNI))
+        if facts:
+            extra = [req for _, req in facts.get("requests", [])[:12]]
+            extra += list(facts.get("paths", [])[:15]) + list(facts.get("errors", [])[:5])
+            if extra:
+                text += " Facts: " + " | ".join(extra) + "."
+        return text
 
     def op_fold(self) -> bool:
         before = self.items()
@@ -170,7 +182,8 @@ class Soak:
             self.count("fold_skip")
             return False
         try:
-            res = fl.apply_fold(self.dir, digest=self.digest("Soak digest"), cfg=CFG)
+            digest = self.digest("Soak digest", fl.index_facts(before, an.foldable))
+            res = fl.apply_fold(self.dir, digest=digest, cfg=CFG)
         except fl.FoldError as exc:
             self.fail("fold refused: %s" % exc)
             return False
@@ -267,6 +280,54 @@ class Soak:
         self.count("undo")
         return True
 
+    # ---- copy of a real session -------------------------------------------------------------------------------- #
+    def load_copy(self, src: Path) -> None:
+        """Seed the temp session from a copy of a real one: transcript, folds/, .state/ and the journal."""
+        src = Path(src)
+        tr = fl.transcript_path(src)
+        if not tr.is_file():
+            raise SystemExit("no transcript in " + str(src))
+        _, items = fl.load_transcript(tr)
+        fl.write_transcript(fl.transcript_path(self.dir), items)
+        for sub in ("folds", ".state", "log"):
+            folder = src / sub
+            if folder.is_dir():
+                for fp in folder.rglob("*"):
+                    if fp.is_file() and fp.suffix in (".md", ".json", ".jsonl"):
+                        dest = self.dir / fp.relative_to(src)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(fp.read_bytes())
+        if (src / "config.json").is_file():
+            (self.dir / "config.json").write_bytes((src / "config.json").read_bytes())
+        res = fl.verify_session(self.dir, CFG)
+        self.baseline_warnings = set(res["warnings"])
+        state = fl.load_state(self.dir)
+        ids = set(self.blocks())
+        for key in ("folds", "merges"):
+            for row in state.get(key) or []:
+                if isinstance(row, dict) and row.get("block"):
+                    ids.add(str(row["block"]))
+        self.copy_ids = ids
+        self.ops["copy_block"] = len(self.blocks())
+        self.ops.setdefault("copy_block", 0)
+
+    def op_real_restore(self) -> None:
+        """One real restore of a block that came from the copied session, then undo puts the block back."""
+        before = self.items()
+        cands = [fl.block_id(it) for it in before if fl.is_block(it) and fl.raw_path(self.dir, fl.block_id(it)).exists()]
+        if not cands:
+            self.count("real_restore_skip")
+            return
+        bid = cands[0]
+        idx = next(i for i, it in enumerate(before) if fl.is_block(it) and fl.block_id(it) == bid)
+        parts = parts_for(self.dir, bid)
+        fl.restore_block(self.dir, bid)
+        if self.items() != before[:idx] + parts + before[idx + 1:]:
+            self.fail("real restore %s: transcript differs from the raw splice" % bid)
+        if not parts or fl.verify_items(list(parts)):
+            self.fail("real restore %s: restored items are not a valid conversation" % bid)
+        self.count("real_restore")
+
     # ---- driver ------------------------------------------------------------------------------------------------ #
     def run(self, cycles: int) -> None:
         self.append()
@@ -297,7 +358,7 @@ class Soak:
                 break
             fl.restore_block(self.dir, blocks[-1])
             self.count("restore_all")
-        left = self.blocks()
+        left = [b for b in self.blocks() if b not in self.copy_ids]
         if left:
             self.fail("restore_all: blocks left without raw copy: %s" % left)
         text = fl.transcript_path(self.dir).read_text(encoding="utf-8")
@@ -306,8 +367,10 @@ class Soak:
             self.fail("restore_all: %d marker(s) not back in the transcript, e.g. %s" % (len(missing), missing[:3]))
         self.check_conserved("restore_all")
         res = fl.verify_session(self.dir, CFG)
-        if not res["ok"]:
-            self.fail("restore_all: verify problems %s" % (res["problems"][:3],))
+        problems = [p for p in res["problems"]
+                    if not (p.split(":", 1)[0] in self.copy_ids and "no raw copy" in p)]
+        if problems:
+            self.fail("restore_all: verify problems %s" % (problems[:3],))
 
 
 def main(argv=None) -> int:
@@ -316,12 +379,17 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--keep", action="store_true", help="keep the synthetic session folder and print its path")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--copy-of", default="", help="copy a real session folder and soak that copy instead")
     args = ap.parse_args(argv)
     tmp = tempfile.TemporaryDirectory(prefix="fh-fold-soak-")
     directory = Path(tmp.name)
     (directory / "transcript.json").write_text(json.dumps({"items": []}), encoding="utf-8")
     soak = Soak(random.Random(args.seed), directory, verbose=args.verbose)
+    if args.copy_of:
+        soak.load_copy(Path(args.copy_of))
     t0 = time.time()
+    if args.copy_of:
+        soak.op_real_restore()
     soak.run(args.cycles)
     dt = time.time() - t0
     ops = " ".join("%s=%d" % (k, soak.ops[k]) for k in sorted(soak.ops))
@@ -329,6 +397,9 @@ def main(argv=None) -> int:
     print("soak: seed=%d cycles=%d items=%d markers=%d archived=%d blocks_now=%d time=%.2fs"
           % (args.seed, args.cycles, len(soak.items()), len(soak.markers), len(soak.archived),
              len(soak.blocks()), dt))
+    if args.copy_of:
+        print("copy of: %s (%d block(s) copied, real restore %s)" % (
+            args.copy_of, soak.ops.get("copy_block", 0), "ok" if soak.ops.get("real_restore") else "skipped"))
     print("ops: " + ops)
     print("final markers in transcript: %d / %d" % (sum(1 for m in soak.markers if m in text), len(soak.markers)))
     if soak.failures:

@@ -80,3 +80,20 @@ class TestSoakTool(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSoakCopy(SessionCase):
+    def test_copy_of_a_real_session_restores_and_stays_clean(self):
+        self.write(turn("a") + turn("b") + turn("c"))
+        fl.apply_fold(self.dir, digest=DIGEST, cfg=self.cfg)
+        path = ROOT / "tools" / "soak.py"
+        spec = importlib.util.spec_from_file_location("fold_soak_copy", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = mod.main(["--copy-of", str(self.dir), "--cycles", "6", "--seed", "3"])
+        out = buf.getvalue()
+        self.assertEqual(code, 0, out)
+        self.assertIn("real restore ok", out)
+        self.assertIn("SOAK OK", out)

@@ -183,6 +183,26 @@
     ctx.append(line, track);
     bits.push(ctx);
 
+    const cache = d.cache || {};
+    if (cache.state) {
+      const row = el("div", "cf-state cf-cache " + cache.state);
+      row.append(el("i", "", "cache"), el("b", "", cache.state), el("span", "",
+        cache.hit === null || cache.hit === undefined ? "no model call recorded yet" : `last call hit ${pct(cache.hit)}`));
+      row.title = `${cache.calls || 0} model call(s) recorded in the session journal`;
+      bits.push(row);
+    }
+    const sav = d.savings || {};
+    if (sav.folded_tokens) {
+      const row = el("div", "cf-state cf-savings");
+      const vs = sav.vs_compaction_tokens || 0;
+      const word = vs > 0 ? `${compact(vs)} tok under the estimate` : vs < 0 ? `${compact(-vs)} tok over the estimate` : "same as the estimate";
+      row.append(el("i", "", "savings"), el("b", "", `${compact(sav.saved_tokens)} tok`),
+        el("span", "", `${pct(sav.saved_pct)} of ${compact(sav.folded_tokens)} folded · stack ${compact(sav.stack_tokens)} · ${word}`));
+      row.title = `folded text ${sav.folded_tokens} tok -> block stack ${sav.stack_tokens} tok; a harness compaction `
+        + `summary is estimated at ~10% of compacted text (${sav.compaction_est_tokens} tok)`;
+      bits.push(row);
+    }
+
     bits.push(chart(d.series));
 
     const hist = Array.isArray(d.history) ? d.history.slice(-8).reverse() : [];

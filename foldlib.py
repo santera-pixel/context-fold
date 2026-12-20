@@ -601,7 +601,7 @@ def count_classes(items: Sequence[dict[str, Any]], indices: Iterable[int]) -> di
 
 
 INDEX_HEAD = "— fold index (written by fh-fold, not by the model) —"
-_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\x22\x27`<>|]+|(?:[\w.\-]+/)+[\w.\-]+")
+_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\x22\x27`<>|]+|(?:[\w.\-]+/)+[\w.\-]+")
 _ERROR_RE = re.compile(r"(?i)\b(traceback|error|exception|failed|failure|not found|no such file|denied|exit code [1-9]\d*|[a-z_]*error|[a-z_]*exception)\b")
 
 
@@ -1241,7 +1241,7 @@ def nudge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict
         f"readable with sed) and then replaces them in the transcript with your digest as block {bid} — nothing is "
         f"lost. fh-fold appends its own factual fold index under your digest (user requests verbatim, commands, "
         f"paths, tool errors), so put decisions, results, numbers, ids and open threads in yours; never send an "
-        f"empty digest. After its receipt, carry on "
+        f"empty digest.{_checklist_block(fold_checklist(session_dir, an))}After its receipt, carry on "
         f"with the user's request.{_merge_hint(an, cfg, bid)}"
     )
 
@@ -1262,8 +1262,8 @@ def gate_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[
         f"FOLDDIGEST\n"
         f"\n"
         f"fh-fold archives those items to {FOLDS_DIRNAME}/{bid}.md (searchable) and replaces them with your digest as "
-        f"block {bid} (plus a factual fold index fh-fold writes under it). After its receipt, re-run the blocked "
-        f"command."
+        f"block {bid} (plus a factual fold index fh-fold writes under it).{_gate_facts(session_dir, an)} After its "
+        f"receipt, re-run the blocked command."
     )
 
 
@@ -1418,7 +1418,7 @@ def compaction_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state:
         f"<{_span_spec(first, last)}>\n"
         f"FOLDDIGEST\n\n"
         f"fh-fold archives those items to {FOLDS_DIRNAME}/{bid}.md (searchable) and replaces them with your digest as "
-        f"block {bid} (plus a factual fold index fh-fold writes under it). After its receipt, carry on with the "
+        f"block {bid} (plus a factual fold index fh-fold writes under it).{_gate_facts(session_dir, an)} After its receipt, carry on with the "
         f"user's request."
     )
 
@@ -1636,6 +1636,165 @@ def _state_block_ids(state: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+_FACT_STOP = frozenset("about after again also been before being between could every first from have into just like make more most much must only other over same should some such than that their them then there these they thing think this those through under until using very want were what when where which while with would your".split())
+
+
+def _split_block_content(content):
+    """(digest, index) of a block: the body after the header line, split at the fold-index marker."""
+    lines = (content or "").splitlines()
+    body = lines[1:] if lines else []
+    cut = next((n for n, ln in enumerate(body) if ln.strip() == INDEX_HEAD), None)
+    if cut is None:
+        return chr(10).join(body).strip(), ""
+    return chr(10).join(body[:cut]).strip(), chr(10).join(body[cut:])
+
+
+def _fact_needles(text, limit=4):
+    out = []
+    for w in re.findall("[A-Za-z0-9_][A-Za-z0-9_.-]{4,}", text or ""):
+        lw = w.strip("._-").lower()
+        if len(lw) >= 5 and lw not in _FACT_STOP and lw not in out:
+            out.append(lw)
+        if len(out) >= limit:
+            break
+    if not out:
+        for w in re.findall("[A-Za-z0-9]{3,}", text or ""):
+            lw = w.lower()
+            if lw not in _FACT_STOP and lw not in out:
+                out.append(lw)
+            if len(out) >= 2:
+                break
+    return out
+
+
+def index_fact_checks(index_text):
+    """The facts a digest should mention, read back from the fold index: one per user request, per mentioned
+    path and per reported tool error, as {kind, label, needles}. A fact counts as present when any needle
+    appears in the digest (case-insensitive)."""
+    facts = []
+    section = None
+    for raw in (index_text or "").splitlines():
+        s = raw.strip()
+        if not s or s == INDEX_HEAD:
+            section = None
+            continue
+        if s.startswith("user requests in this span"):
+            section = "requests"
+            continue
+        if s.startswith("tool calls:") or s.startswith("bash commands:"):
+            section = None
+            continue
+        if s.startswith("paths mentioned:"):
+            rest = s[len("paths mentioned:"):].strip()
+            plus = rest.rfind("(+")
+            if plus > 0 and rest.endswith("more)"):
+                rest = rest[:plus].rstrip()
+            for item in rest.split(","):
+                item = item.strip()
+                if not item or item.endswith("\u2026"):
+                    continue
+                needles = [item.lower()]
+                base = item.replace(chr(92), "/").rsplit("/", 1)[-1].lower()
+                if base and base != item.lower() and len(base) >= 4:
+                    needles.append(base)
+                facts.append({"kind": "path", "label": item if len(item) <= 60 else item[:57] + "\u2026",
+                              "needles": needles})
+            section = None
+            continue
+        if s.startswith("tool results reporting errors"):
+            section = "errors"
+            continue
+        if s.startswith("blocks merged"):
+            section = None
+            continue
+        if s.startswith("\u00b7"):
+            body = s[1:].strip()
+            if section == "requests":
+                if "more requests are in the archive" in body:
+                    continue
+                if body.startswith("item "):
+                    colon = body.find(":")
+                    if colon > 0:
+                        body = body[colon + 1:].strip()
+                text = body.strip("\u201c\u201d" + chr(34))
+                needles = _fact_needles(text)
+                if needles:
+                    facts.append({"kind": "request", "label": "request \u201c" + _short(text, 48) + "\u201d",
+                                  "needles": needles})
+            elif section == "errors":
+                needles = _fact_needles(body)
+                if needles:
+                    facts.append({"kind": "error", "label": "error \u201c" + _short(body, 48) + "\u201d",
+                                  "needles": needles})
+    return facts
+
+
+def check_index_facts(digest, index_text):
+    """{total, present, missing} - how many facts from the fold index the digest mentions."""
+    facts = index_fact_checks(index_text)
+    low = (digest or "").lower()
+    missing = [f["label"] for f in facts if not any(n in low for n in f["needles"])]
+    return {"total": len(facts), "present": len(facts) - len(missing), "missing": missing}
+
+
+def _checklist_block(bullets):
+    if not bullets:
+        return ""
+    return ("\nThe fold index will carry these facts - make sure your digest mentions them:\n"
+            + chr(10).join(bullets) + chr(10))
+
+
+def fold_checklist(session_dir, an, limit=3):
+    """The facts the fold index will carry for this fold, as short bullet lines for the directive."""
+    try:
+        _, items = load_transcript(transcript_path(Path(session_dir)))
+    except (OSError, FoldError, ValueError):
+        return []
+    if not an.foldable:
+        return []
+    facts = index_facts(items, an.foldable)
+    out = []
+    for _, text in facts["requests"][:limit]:
+        out.append("  \u00b7 request: \u201c" + _short(text, 120) + "\u201d")
+    if facts["paths"]:
+        shown = facts["paths"][:5]
+        out.append("  \u00b7 paths: " + ", ".join(shown)
+                   + (f" (+{len(facts['paths']) - len(shown)} more)" if len(facts["paths"]) > len(shown) else ""))
+    if facts["bash"]:
+        cmds = facts["bash"][:2]
+        out.append("  \u00b7 commands: " + "; ".join("\u201c" + _short(c, 70) + "\u201d" for c, _ in cmds)
+                   + (f" (+{len(facts['bash']) - len(cmds)} more)" if len(facts["bash"]) > len(cmds) else ""))
+    for err in facts["errors"][:2]:
+        out.append("  \u00b7 error: \u201c" + _short(err, 100) + "\u201d")
+    return out
+
+
+def fold_fact_line(session_dir, an, width=130):
+    """One short line of index facts for the gate refusal (which must stay under the hook's 1000 chars)."""
+    try:
+        _, items = load_transcript(transcript_path(Path(session_dir)))
+    except (OSError, FoldError, ValueError):
+        return ""
+    if not an.foldable:
+        return ""
+    facts = index_facts(items, an.foldable)
+    bits = []
+    if facts["requests"]:
+        bits.append("\u201c" + _short(facts["requests"][0][1], 56) + "\u201d")
+    if facts["paths"]:
+        bits.append("paths " + ", ".join(p.replace(chr(92), "/").rsplit("/", 1)[-1] for p in facts["paths"][:2]))
+    if facts["errors"]:
+        bits.append("error \u201c" + _short(facts["errors"][0], 36) + "\u201d")
+    if not bits:
+        return ""
+    return _short("Keep in the digest: " + " \u00b7 ".join(bits), width)
+
+
+def _gate_facts(session_dir, an):
+    line = fold_fact_line(session_dir, an)
+    return (chr(10) + line) if line else ""
+
+
 def verify_session(session_dir: Path, cfg: dict[str, Any] | None = None, block: str | None = None) -> dict[str, Any]:
     """Integrity check of the block stack: digest text, archive, raw copy (and whether it restores), state entry,
     and orphan files under folds/. Problems fail the check; warnings do not."""
@@ -1657,12 +1816,17 @@ def verify_session(session_dir: Path, cfg: dict[str, Any] | None = None, block: 
         p: list[str] = []
         w: list[str] = []
         content = item_text(it)
-        lines = content.splitlines()
-        digest = chr(10).join(lines[1:]).strip() if lines else ""
+        digest, index_text = _split_block_content(content)
         if not digest:
             p.append("the block has no digest text")
         elif len(digest) < int(cfg.get("digest_min_chars") or 0):
             w.append(f"digest is only {len(digest)} chars")
+        fact_res = check_index_facts(digest, index_text)
+        if fact_res["total"] and fact_res["missing"]:
+            shown = "; ".join(fact_res["missing"][:3])
+            more = len(fact_res["missing"]) - 3
+            w.append(f"digest does not mention {len(fact_res['missing'])} of {fact_res['total']} index fact(s): "
+                     + shown + (f" (+{more} more)" if more > 0 else ""))
         arch = folds_dir(session_dir) / f"{bid}.md"
         if not arch.is_file():
             p.append(f"archive {FOLDS_DIRNAME}/{bid}.md is missing")
@@ -1707,7 +1871,7 @@ def verify_session(session_dir: Path, cfg: dict[str, Any] | None = None, block: 
         elif bid.startswith("M") and raw_kind not in (None, "merge"):
             w.append("state says merge but the raw copy is not a merge")
         rows.append({"id": bid, "ok": not p, "problems": p, "warnings": w, "archive": arch.is_file(),
-                     "raw": rawp.is_file(), "restorable": restorable, "state": kind})
+                     "raw": rawp.is_file(), "restorable": restorable, "state": kind, "facts": fact_res})
         problems += [f"{bid}: {x}" for x in p]
         warnings += [f"{bid}: {x}" for x in w]
     fdir = folds_dir(session_dir)
@@ -1730,9 +1894,11 @@ def verify_text(res: dict[str, Any]) -> str:
     printed: set[str] = set()
     for row in res.get("blocks") or []:
         flags = "  PROBLEM" if not row.get("ok") else ("  warnings" if row.get("warnings") else "")
+        fr = row.get("facts") or {}
+        fact_txt = (f" · facts {fr.get('present')}/{fr.get('total')}" if fr.get("total") else "")
         out.append(f"  {row['id']}: digest ok · archive {'ok' if row.get('archive') else 'MISSING'} · raw "
                    f"{'ok' if row.get('raw') else 'missing'} · restorable {'yes' if row.get('restorable') else 'no'}"
-                   f" · state {row.get('state') or 'none'}{flags}")
+                   f" · state {row.get('state') or 'none'}{fact_txt}{flags}")
         for x in row.get("problems") or []:
             printed.add(f"{row['id']}: {x}")
             out.append(f"      problem: {x}")

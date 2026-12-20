@@ -8,6 +8,29 @@ All notable changes to Context Fold are recorded here. The format follows
 
 Nothing yet.
 
+## [0.9.1] - 2026-12-20
+
+Gap fill between 0.8.0 and 0.9.0's roadmap: everything the docs promised, tested.
+
+### Added
+
+- `fh-fold verify` checks that each digest mentions the facts its fold index recorded (requests, paths, reported
+  tool errors). Missing facts are warnings (`facts 7/11` on the row, `digest does not mention N of M index
+  fact(s)`), never problems; merged blocks carry no fact check.
+- The fold notice, the compaction note and the gate refusal now tell the model which facts to keep
+  (`Keep in the digest: …`), still inside the hook's 1000-character reason limit.
+- The add-on capability line advertises `fh-fold show`, `fh-fold find` and `fh-fold verify`.
+- The Fold panel shows cache state (`warm` / `cool` / `cold` from the last model call's hit rate) and savings
+  against compaction (`folded`, `stack`, `saved %`, `vs_compaction`) through the new `cache` and `savings`
+  fields of `/api/workbench/fold`.
+- `slow_recovery` alarm: recorded once per block when a fold's cache hit only returns after more than 3 calls.
+- `python tools/soak.py --copy-of <session dir>` copies a real session, restores one real block byte-for-byte
+  from its raw copy and then runs the random fold/merge/restore/undo sequence on the copy.
+
+### Fixed
+
+- Path detection in the fold index and fact check now accepts forward-slash Windows paths (`C:/proj/x.py`).
+
 ## [0.9.0] - 2026-12-20
 
 Release candidate: public repository, CI, changelog, install from URL, soak test, and one data-safety fix the soak
@@ -154,6 +177,7 @@ First working release.
 - `addon.json`, `config.json`, offline tests under `tests/`.
 
 [Unreleased]: https://github.com/santera-pixel/context-fold/compare/v0.9.0...HEAD
+[0.9.1]: https://github.com/santera-pixel/context-fold/releases/tag/v0.9.1
 [0.9.0]: https://github.com/santera-pixel/context-fold/releases/tag/v0.9.0
 [0.8.0]: https://github.com/santera-pixel/context-fold/releases/tag/v0.8.0
 [0.7.0]: https://github.com/santera-pixel/context-fold/releases/tag/v0.7.0

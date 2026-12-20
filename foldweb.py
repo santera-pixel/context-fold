@@ -15,6 +15,10 @@ import foldlib as fl
 BASELINE_CALLS = 5      # calls before a fold that set its "ordinary" cache hit
 HISTORY_ROWS = 20
 SERIES_CALLS = 60       # calls drawn in the chart
+RECOVERY_ALARM_CALLS = 3   # a fold whose cache hit is still down after this many calls raises an alarm
+COMPACTION_KEEP_PCT = 10   # estimate: a harness compaction summary keeps ~10% of the compacted text
+WARM_HIT = 80.0
+COOL_HIT = 30.0
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -172,9 +176,48 @@ def panel(sid: str, directory: Path | None = None) -> dict[str, Any]:
     history.sort(key=lambda h: str(h.get("at") or ""))
     history = history[-HISTORY_ROWS:]
     try:
+        alarmed = list(state.get("recovery_alarmed") or [])
+        fresh = [f for f in folds if f.get("recovered") and (f.get("recovered_calls") or 0) > RECOVERY_ALARM_CALLS
+                 and f.get("block") and f["block"] not in alarmed]
+        if fresh:
+            for f in fresh:
+                fl._alarm(state, "slow_recovery",
+                          "%s: cache hit back only after %s call(s)" % (f["block"], f["recovered_calls"]))
+                alarmed.append(f["block"])
+            state["recovery_alarmed"] = alarmed
+            fl.save_state(directory, state)
+    except Exception:  # noqa: BLE001 - an alarm must not break the panel
+        pass
+    try:
         alarms = fl.alarms_summary(state, limit=6)
     except Exception:  # noqa: BLE001 - an older state.json has no alarms
         alarms = {"total": 0, "by_kind": {}, "recent": [], "last": None}
+    last_call = rows[-1] if rows else None
+    hit = float(last_call["hit"]) if last_call else None
+    cache = {"state": ("warm" if hit is not None and hit >= WARM_HIT else
+                       "cool" if hit is not None and hit >= COOL_HIT else "cold"),
+             "hit": hit, "calls": len(rows), "at": last_call["ts"] if last_call else None}
+    try:
+        _, items = fl.load_transcript(fl.transcript_path(directory))
+    except Exception:  # noqa: BLE001
+        items = []
+    present = [fl.block_id(it) for it in items if fl.is_block(it)]
+    tok_by_fold = {f.get("block"): int(f.get("tokens") or 0) for f in fold_list}
+    merged_by = {m.get("block"): list(m.get("merged") or m.get("ids") or []) for m in merges if isinstance(m, dict)}
+    folded_tokens = 0
+    for bid in present:
+        if bid in tok_by_fold:
+            folded_tokens += tok_by_fold[bid]
+        elif bid in merged_by:
+            folded_tokens += sum(tok_by_fold.get(x, 0) for x in merged_by[bid])
+    cpt = float(cfg.get("chars_per_token") or 4.0) or 4.0
+    stack_tokens = int(round(sum(fl.item_chars(it) for it in items if fl.is_block(it)) / cpt))
+    saved = max(folded_tokens - stack_tokens, 0)
+    compaction_est = int(round(folded_tokens * COMPACTION_KEEP_PCT / 100.0))
+    savings = {"folded_tokens": folded_tokens, "stack_tokens": stack_tokens, "saved_tokens": saved,
+               "saved_pct": round(100.0 * saved / folded_tokens, 1) if folded_tokens else 0.0,
+               "compaction_est_tokens": compaction_est,
+               "vs_compaction_tokens": (compaction_est - stack_tokens) if folded_tokens else 0}
     try:
         health = fl.block_health(directory)
     except Exception:  # noqa: BLE001 - health must not break the panel
@@ -192,4 +235,5 @@ def panel(sid: str, directory: Path | None = None) -> dict[str, Any]:
         "series": series,
         "series_total": len(rows),
         "history": history, "alarms": alarms, "health": health,
+        "cache": cache, "savings": savings,
     }

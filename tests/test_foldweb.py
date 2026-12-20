@@ -329,3 +329,79 @@ class TestPanelRecall(Base):
         d = fw.panel("s1", directory=self.dir)
         self.assertEqual(d["alarms"], {"total": 0, "by_kind": {}, "recent": [], "last": None})
         self.assertEqual(d["history"], [])
+
+
+class TestPanelState(Base):
+    def _block(self, bid: str = "B0001") -> dict:
+        return {"role": "user", "content": f"[fold block {bid}] folded 3 items · transcript items 0–2 · "
+                f"~1.0K tokens est. · 2026-01-01T00:00:00Z · archive: folds/{bid}.md" + chr(10) + chr(10) + "digest text " * 40}
+
+    def test_cache_state_follows_the_last_call(self):
+        self.write("x", steady(5), state={}, meta={}, config={}, folded={"enabled": True})
+        d = fw.panel("s1", directory=self.dir)
+        self.assertEqual(d["cache"]["state"], "warm")
+        self.assertGreater(d["cache"]["hit"], 80)
+        self.assertEqual(d["cache"]["calls"], 5)
+        self.write("x", steady(5) + [call(5, 100_000, 40_000)], state={}, meta={}, config={},
+                   folded={"enabled": True})
+        d = fw.panel("s1", directory=self.dir)
+        self.assertEqual(d["cache"]["state"], "cool")
+        self.assertAlmostEqual(d["cache"]["hit"], 40.0)
+        self.write("x", steady(5) + [call(5, 100_000, 10_000)], state={}, meta={}, config={},
+                   folded={"enabled": True})
+        d = fw.panel("s1", directory=self.dir)
+        self.assertEqual(d["cache"]["state"], "cold")
+        self.write("x", [], state={}, meta={}, config={}, folded={"enabled": True})
+        d = fw.panel("s1", directory=self.dir)
+        self.assertEqual(d["cache"]["state"], "cold")
+        self.assertIsNone(d["cache"]["hit"])
+
+    def test_savings_counts_blocks_in_the_stack(self):
+        import foldlib as fl
+        items = [self._block(), {"role": "user", "content": "next"}]
+        fl.write_transcript(self.dir / "transcript.json", items)
+        block_chars = fl.item_chars(items[0])
+        state = {"folds": [{"block": "B0001", "at": iso(T0 + 10), "tokens": 50_000, "digest_chars": 2000}]}
+        self.write("x", [], state=state, meta={}, config={},
+                   folded={"enabled": True, "chars_per_token": 4.0})
+        d = fw.panel("s1", directory=self.dir)
+        s = d["savings"]
+        stack = int(round(block_chars / 4.0))
+        self.assertEqual(s["folded_tokens"], 50_000)
+        self.assertEqual(s["stack_tokens"], stack)
+        self.assertEqual(s["saved_tokens"], 50_000 - stack)
+        self.assertEqual(s["saved_pct"], round(100.0 * (50_000 - stack) / 50_000, 1))
+        self.assertEqual(s["compaction_est_tokens"], 5_000)
+        self.assertEqual(s["vs_compaction_tokens"], 5_000 - stack)
+        fl.write_transcript(self.dir / "transcript.json", [{"role": "user", "content": "no blocks yet"}])
+        d = fw.panel("s1", directory=self.dir)
+        self.assertEqual(d["savings"]["folded_tokens"], 0)
+        self.assertEqual(d["savings"]["saved_tokens"], 0)
+
+    def test_slow_recovery_raises_one_alarm(self):
+        rows = steady(6) + [call(6, 104_000, 103_870, turn=4), call(7, 60_000, 500, turn=5),
+                            call(8, 60_000, 500), call(9, 60_000, 500), call(10, 60_000, 59_900)]
+        state = {"folds": [{"block": "B0001", "at": iso(rows[6]["ts"]), "items": 10, "tokens": 50_000,
+                            "digest_chars": 2000, "archive": "folds/B0001.md"}]}
+        self.write("x", rows, state=state, meta={}, config={}, folded={"enabled": True})
+        d = fw.panel("s1", directory=self.dir)
+        f = d["fold_list"][0]
+        self.assertTrue(f["recovered"])
+        self.assertEqual(f["recovered_calls"], 4)
+        saved = json.loads((self.dir / "folds" / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual([a["kind"] for a in saved.get("alarms", [])].count("slow_recovery"), 1)
+        self.assertEqual(saved.get("recovery_alarmed"), ["B0001"])
+        self.assertEqual(d["alarms"]["by_kind"].get("slow_recovery"), 1)
+        d2 = fw.panel("s1", directory=self.dir)
+        saved2 = json.loads((self.dir / "folds" / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual([a["kind"] for a in saved2["alarms"]].count("slow_recovery"), 1)
+        self.assertEqual(d2["alarms"]["by_kind"].get("slow_recovery"), 1)
+
+    def test_fast_recovery_raises_no_alarm(self):
+        rows = steady(6) + [call(6, 104_000, 103_870, turn=4), call(7, 12_000, 4_000, turn=5),
+                            call(8, 12_500, 12_370, turn=6)]
+        state = {"folds": [{"block": "B0001", "at": iso(rows[6]["ts"]), "items": 10, "tokens": 50_000,
+                            "digest_chars": 2000, "archive": "folds/B0001.md"}]}
+        self.write("x", rows, state=state, meta={}, config={}, folded={"enabled": True})
+        d = fw.panel("s1", directory=self.dir)
+        self.assertNotIn("slow_recovery", d["alarms"].get("by_kind", {}))

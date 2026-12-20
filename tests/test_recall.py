@@ -269,3 +269,59 @@ class TestCli(SessionCase):
         rc, out = self.run_cli("find", "([", "--regex")
         self.assertEqual(rc, 1)
         self.assertIn("fh-fold:", out)
+
+
+FACT_ITEMS = [user("please fix the quokka migration in C:/proj/quokka_store.py"),
+              assistant("working", calls=[("call_q", "bash build")]),
+              tool("call_q", "build output" + chr(10) + "RuntimeError: quokka exploded badly"),
+              note("turn q | context 900 / 256,000 tokens"),
+              assistant("done: patched C:/proj/quokka_store.py"),
+              user("now do the next thing")]
+
+
+class TestFacts(SessionCase):
+    def fold_with(self, digest):
+        fl.write_transcript(fl.transcript_path(self.dir), list(FACT_ITEMS))
+        res = fl.apply_fold(self.dir, digest=digest, cfg=self.cfg, at="2026-01-01T00:00:00Z")
+        return res.block_id
+
+    def test_split_block_and_index_fact_kinds(self):
+        bid = self.fold_with("Fixed the quokka migration in C:/proj/quokka_store.py after RuntimeError.")
+        block = [it for it in self.items() if fl.is_block(it)][0]
+        digest, index = fl._split_block_content(fl.item_text(block))
+        self.assertNotIn(fl.INDEX_HEAD, digest)
+        self.assertIn(fl.INDEX_HEAD, index)
+        kinds = {f["kind"] for f in fl.index_fact_checks(index)}
+        self.assertEqual(kinds, {"request", "path", "error"})
+        chk = fl.check_index_facts(digest, index)
+        self.assertEqual(chk["missing"], [])
+        self.assertEqual(chk["present"], chk["total"])
+
+    def test_digest_mentioning_the_facts_has_no_fact_warning(self):
+        bid = self.fold_with("Fixed the quokka migration in C:/proj/quokka_store.py after RuntimeError; next steps noted.")
+        res = fl.verify_session(self.dir, self.cfg)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["blocks"][0]["warnings"], [])
+        self.assertEqual(res["blocks"][0]["facts"]["missing"], [])
+        self.assertGreaterEqual(res["blocks"][0]["facts"]["present"], 3)
+        self.assertIn("facts ", fl.verify_text(res))
+
+    def test_digest_missing_the_facts_is_warned(self):
+        bid = self.fold_with("Some work was done on the task and the result was recorded for later reference.")
+        res = fl.verify_session(self.dir, self.cfg)
+        self.assertTrue(res["ok"], res["problems"])
+        row = res["blocks"][0]
+        self.assertLess(row["facts"]["present"], row["facts"]["total"])
+        self.assertTrue(any("index fact" in w for w in row["warnings"]), row["warnings"])
+        text = fl.verify_text(res)
+        self.assertIn(f"facts {row['facts']['present']}/{row['facts']['total']}", text)
+
+    def test_merge_block_has_no_fact_checks(self):
+        self.fold_with("Some work was done on the task and the result was recorded for later reference.")
+        fl.write_transcript(fl.transcript_path(self.dir), self.items() + list(FACT_ITEMS))
+        r2 = fl.apply_fold(self.dir, digest="Second digest about the quokka request and its outcome today.", cfg=self.cfg)
+        fl.merge_blocks(self.dir, ["B0001", r2.block_id], digest="Merged digest of both blocks about the quokka task.", cfg=self.cfg)
+        res = fl.verify_session(self.dir, self.cfg)
+        m = [b for b in res["blocks"] if b["id"] == "M0001"][0]
+        self.assertEqual(m["facts"]["total"], 0)
+        self.assertFalse(any("index fact" in w for w in m["warnings"]))

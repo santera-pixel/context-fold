@@ -64,3 +64,10 @@
 .cf-alarms.bad { color: var(--amber); }
 .cf-alarm-last { color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #cf-chip.bad { color: var(--amber); }
+.cf-state { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.cf-state i { font-style: normal; color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; min-width: 46px; }
+.cf-state b { font-weight: 600; color: var(--ink); }
+.cf-state span { color: var(--soft); flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cf-cache.warm b { color: var(--ink); }
+.cf-cache.cool b { color: var(--soft); }
+.cf-cache.cold b { color: var(--amber); }

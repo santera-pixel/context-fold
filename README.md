@@ -262,6 +262,34 @@ Three things Fold now decides on its own:
   block, at, items, tokens, digest chars, archive, hit / baseline hit / recovered for folds, merged ids for
   merges), `alarms` (`total`, `by_kind`, `recent`, `last`) and `health` (`ok`, `problems`).
 
+## Recall facts, cache state and savings (0.9.1)
+
+- **Digest facts check.** `fh-fold verify` splits each block at its fold index and checks the digest against the
+  facts the index already recorded: every user request in the span (a distinctive word of it), every path
+  mentioned (the path or its basename) and every tool error reported. A missing fact is a warning
+  (`facts 7/11` on the row, `digest does not mention N of M index fact(s): …`), never a problem, because a digest
+  is prose; merged blocks carry no fact check and neither do folds whose index listed no facts.
+- **What to keep.** The `[fold]` notice lists the same facts (`The fold index will carry these facts - make sure
+  your digest mentions them:`), and the compaction note and the gate refusal add one short
+  `Keep in the digest: “request” · paths a, b · error “…”` line, so the model knows before writing. The gate
+  reason stays under the hook's 1000-character limit. The capability line now advertises `fh-fold show`,
+  `fh-fold find` and `fh-fold verify`.
+- **Cache state and savings in the panel.** `/api/workbench/fold` adds `cache` (`warm` when the last model
+  call's cache hit was at least 80 %, `cool` from 30 %, otherwise `cold`; with hit, calls and time) and `savings`
+  (`folded_tokens` still held in folded blocks, `stack_tokens` of their digests, `saved_tokens`, `saved_pct`,
+  `compaction_est_tokens` = 10 % of the folded text, `vs_compaction_tokens` = that estimate minus the stack). The
+  popover draws two rows: `cache warm · last call hit 97.5%` and
+  `savings 412K tok · 96.3% of 428K folded · stack 16K · 27K tok under the estimate`.
+- **Slow recovery alarm.** When a fold's recovered read only comes back after more than 3 calls, the panel
+  records one `slow_recovery` alarm per block (`recovery_alarmed` in `folds/state.json` prevents repeats from the
+  4-second poll); it appears in the popover alarm box and in `fh-fold status`.
+- **Real-session soak.** `python tools/soak.py --copy-of <session dir>` copies a real session (transcript,
+  `folds/`, `.state/`, `log/journal.jsonl`, `config.json`) into a temp folder, restores one real folded block
+  byte-for-byte from its raw copy, then runs the usual random folds, merges, restores and undos on the copy with
+  the same invariants and restores everything at the end. The live session `20261220-143119-6ce192` ran 60
+  cycles clean: 7 real blocks copied, M0003 restored from its raw copy, 20 folds, 13 merges, 18 restores,
+  7 undos, 12 verifies, 12 `find` probes, 352 of 352 markers back.
+
 ## Restore and undo (0.6.0)
 
 Every fold and merge now writes a raw copy beside its archive: `folds/B0001.json` holds the exact items the block replaced (`folds/M0001.json` holds the merged blocks). `fh-fold restore B0001` puts them back in place of the block; if B0001 was swallowed by a merge, the merge is unwrapped first (nested merges too). `fh-fold undo` picks the last fold/merge still in the transcript and restores it; a restore is itself recorded in `folds/state.json` history so a second `undo` walks further back. `--dry-run` shows the effect and writes nothing.
@@ -383,10 +411,31 @@ Run the tests with `python -m unittest discover -s tests` from this folder.
   payload build, that fold / merge / restore / undo splice the transcript exactly, and that `find` reaches markers
   that live only in an archive; at the end it restores every block and checks that every marker is back in the
   transcript. `python tools/soak.py` (60 cycles, about 3 s, seed 20261220); options `--cycles N`, `--seed S`,
-  `--keep`, `--verbose`; exit 1 on any violation.
+  `--keep`, `--verbose`, `--copy-of <session dir>` (run the same sequence on a temp copy of a real session and
+  restore one of its real blocks from its raw copy first); exit 1 on any violation.
 - **Found by the soak**: block ids used to be reused after a restore or undo, so folding again overwrote the old
   archive and raw copy. `used_ids()` now takes the next id from the transcript plus every block recorded in
   `folds/state.json`, so B0001 or M0001 is never issued twice in a session.
+
+## 1.0.0 criteria
+
+Context Fold moves from 0.9.x to 1.0.0 when all six hold; the evidence for each is in
+[docs/VERIFICATION.md](docs/VERIFICATION.md).
+
+1. **Nothing is lost** — the synthetic soak and the `--copy-of` real-session soak restore every block and every
+   written marker is back in the transcript; `verify` reports no problems.
+2. **Reversible in practice** — `restore` and `undo` round-trip a real folded block byte-for-byte from its raw
+   copy, and ids are never reused (an earlier archive and raw copy stay byte-identical after fold → restore →
+   fold).
+3. **Recall works** — `find` reaches any folded text by archive line, `show` prints a whole block, `verify`
+   flags missing archives, raw copies and digest facts; the capability line and the fold/compaction/gate
+   directives tell the model to use them and what to keep.
+4. **Visible** — the Fold panel in the live app shows history, cache state, savings against compaction, alarms
+   and health.
+5. **Bounded and documented** — gate, proactive fold, compaction veto, alarms and the panel payload have tests,
+   and README, DESIGN, VERIFICATION and CHANGELOG describe the code at the release tag.
+6. **Shipping** — the public repository, the CI matrix (3 OS × 4 Python versions) and install/update from the
+   GitHub URL are green at the tagged commit.
 
 ## Known limits
 

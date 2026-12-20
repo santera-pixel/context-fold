@@ -626,3 +626,45 @@ class TestGateHardening(SessionCase):
         self.assertTrue(fl.load_state(self.dir).get("gate_since"))
         fl.apply_fold(self.dir, digest=DIGEST, cfg=dict(self.cfg, budget_tokens=300), at="T1")
         self.assertIsNone(fl.load_state(self.dir).get("gate_since"))
+
+
+class TestChecklist(SessionCase):
+    def _items(self):
+        return [user("please fix the quokka migration in C:/proj/quokka_store.py"),
+                assistant("working", calls=[("call_q", "bash build")]),
+                tool("call_q", "build output" + chr(10) + "RuntimeError: quokka exploded badly"),
+                note("turn q | context 900 / 256,000 tokens"),
+                assistant("done: patched C:/proj/quokka_store.py"),
+                user("now do the next thing")]
+
+    def test_nudge_carries_the_index_facts_checklist(self):
+        items = self._items()
+        self.write(items)
+        cfg = dict(self.cfg, budget_tokens=10)
+        an = fl.analyze(items, cfg)
+        text = fl.nudge_text(self.dir, an, cfg, {})
+        self.assertIn("fold index will carry these facts", text)
+        self.assertIn("quokka migration", text)
+        self.assertIn("quokka_store.py", text)
+        self.assertIn("RuntimeError", text)
+        self.assertLessEqual(len(text), 2000)
+
+    def test_gate_and_compaction_carry_a_short_fact_line(self):
+        items = self._items()
+        self.write(items)
+        cfg = dict(self.cfg, budget_tokens=10)
+        an = fl.analyze(items, cfg)
+        gate = fl.gate_text(self.dir, an, cfg, {})
+        self.assertIn("Keep in the digest:", gate)
+        self.assertIn("quokka", gate)
+        self.assertLessEqual(len(gate), 1000)
+        note_text = fl.compaction_text(self.dir, an, cfg, {})
+        self.assertIn("Keep in the digest:", note_text)
+        self.assertLessEqual(len(note_text), 1000)
+
+    def test_checklist_is_empty_without_foldable_items(self):
+        items = [user("only a request")]
+        self.write(items)
+        an = fl.analyze(items, self.cfg)
+        self.assertEqual(fl.fold_checklist(self.dir, an), [])
+        self.assertEqual(fl.fold_fact_line(self.dir, an), "")
