@@ -14,6 +14,8 @@ import json
 import os
 import re
 import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -293,6 +295,88 @@ def write_transcript(path: Path, items: Sequence[dict[str, Any]]) -> None:
     atomic_write_text(path, json.dumps({"items": list(items)}, indent=1, ensure_ascii=False) + "\n")
 
 
+# ---- the session lock and raw copies (0.6.0) ---------------------------------------------------------------------- #
+
+LOCK_NAME = ".lock"
+
+
+if os.name == "nt":
+    import msvcrt
+
+    def _try_lock(fh):
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock(fh):
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _try_lock(fh):
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(fh):
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def session_lock(session_dir: Path, timeout: float = 15.0):
+    """One writer at a time per session: fold, merge, restore and undo take this lock around their writes.
+    Cross-platform (msvcrt byte lock on Windows, flock elsewhere); waits up to `timeout` seconds, then refuses."""
+    d = folds_dir(session_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / LOCK_NAME
+    fh = open(path, "a+b")
+    got = False
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"0")
+            fh.flush()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                _try_lock(fh)
+                got = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise FoldError(f"another fh-fold operation is writing this session ({path.as_posix()} is locked); "
+                                    f"waited {timeout:.1f}s, nothing was written. Try again in a moment.") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        if got:
+            try:
+                _unlock(fh)
+            except OSError:
+                pass
+        fh.close()
+
+
+def raw_path(session_dir: Path, bid: str) -> Path:
+    """The exact raw copy next to the line-numbered archive: folds/<BID>.json (what restore puts back)."""
+    return folds_dir(session_dir) / f"{bid}.json"
+
+
+def _write_raw(session_dir: Path, payload: dict[str, Any]) -> str:
+    bid = str(payload["block"])
+    rel = f"{FOLDS_DIRNAME}/{bid}.json"
+    atomic_write_text(raw_path(session_dir, bid), json.dumps(payload, ensure_ascii=False) + chr(10))
+    return rel
+
+
+def write_raw_fold(session_dir: Path, bid: str, *, at: str, items: Sequence[dict[str, Any]]) -> str:
+    return _write_raw(session_dir, {"version": 1, "kind": "fold", "block": bid, "at": at, "items": list(items)})
+
+
+def write_raw_merge(session_dir: Path, bid: str, *, at: str, ids: Sequence[str],
+                    blocks: Sequence[dict[str, Any]]) -> str:
+    return _write_raw(session_dir, {"version": 1, "kind": "merge", "block": bid, "at": at, "ids": list(ids),
+                                    "blocks": list(blocks)})
+
+
 # ---- archive rendering ------------------------------------------------------------------------------------------- #
 
 _BAR = "════════"
@@ -551,14 +635,19 @@ def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = N
              "index_chars": len(index), "archive": archive_rel, "items_before": len(items),
              "items_after": len(new_items), "classes": count_classes(items, an.foldable)}
     if not dry_run:
-        atomic_write_text(archive_abs, archive)
-        write_transcript(path, new_items)
-        state = load_state(session_dir)
-        state["folds"] = list(state.get("folds") or []) + [stats]
-        state["gate_streak"] = 0
-        state["compact_vetoes"] = 0
-        state["last_nudge_tokens"] = 0
-        save_state(session_dir, state)
+        with session_lock(session_dir):
+            if load_transcript(path)[1] != items:
+                raise FoldError("the transcript changed while folding; nothing was written. Run the fold again.")
+            stats["raw"] = write_raw_fold(session_dir, bid, at=at, items=[items[i] for i in an.foldable])
+            atomic_write_text(archive_abs, archive)
+            write_transcript(path, new_items)
+            state = load_state(session_dir)
+            state["folds"] = list(state.get("folds") or []) + [stats]
+            state["history"] = list(state.get("history") or []) + [{"op": "fold", "block": bid, "at": at}]
+            state["gate_streak"] = 0
+            state["compact_vetoes"] = 0
+            state["last_nudge_tokens"] = 0
+            save_state(session_dir, state)
     receipt = fold_receipt(stats, an, dry_run=dry_run, archive_abs=archive_abs.as_posix(), cfg=cfg,
                            stack_after=[item_chars(it) for it in new_items[:len(kept_blocks) + 1]])
     return FoldResult(block_id=bid, items=new_items, archive_path=archive_abs.as_posix(), receipt=receipt, stats=stats)
@@ -610,6 +699,8 @@ def load_state(session_dir: Path) -> dict[str, Any]:
     data.setdefault("version", 1)
     data.setdefault("folds", [])
     data.setdefault("merges", [])
+    data.setdefault("restores", [])
+    data.setdefault("history", [])
     data.setdefault("nudges", 0)
     data.setdefault("last_nudge_tokens", 0)
     return data
@@ -707,18 +798,173 @@ def merge_blocks(session_dir: Path, ids: Sequence[str], *, digest: str, cfg: dic
              "digest_chars": len(digest), "index_chars": len(index), "archive": archive_rel,
              "items_before": len(items), "items_after": len(new_items)}
     if not dry_run:
-        atomic_write_text(archive_abs, archive)
-        write_transcript(path, new_items)
-        state = load_state(session_dir)
-        state["merges"] = list(state.get("merges") or []) + [stats]
-        state["gate_streak"] = 0
-        state["compact_vetoes"] = 0
-        save_state(session_dir, state)
+        with session_lock(session_dir):
+            if load_transcript(path)[1] != items:
+                raise FoldError("the transcript changed while merging; nothing was written. Run the merge again.")
+            stats["raw"] = write_raw_merge(session_dir, mid, at=at, ids=ids, blocks=merged_items)
+            atomic_write_text(archive_abs, archive)
+            write_transcript(path, new_items)
+            state = load_state(session_dir)
+            state["merges"] = list(state.get("merges") or []) + [stats]
+            state["history"] = list(state.get("history") or []) + [{"op": "merge", "block": mid, "at": at}]
+            state["gate_streak"] = 0
+            state["compact_vetoes"] = 0
+            save_state(session_dir, state)
     receipt = (f"{'DRY RUN — nothing written. ' if dry_run else ''}merged blocks {', '.join(ids)} into {mid}: "
                f"~{fmt_k(tokens)} tokens of digests replaced by a {len(digest)}-char digest. "
                f"Transcript {len(items)} -> {len(new_items)} items. Note: the stack was rewritten, so the prefix "
                f"cache re-reads from the merge onward once.\narchive: {archive_abs.as_posix()}")
     return FoldResult(block_id=mid, items=new_items, archive_path=archive_abs.as_posix(), receipt=receipt, stats=stats)
+
+
+# ---- restore and undo ------------------------------------------------------------------------------------------- #
+
+@dataclass
+class RestoreResult:
+    block_id: str
+    items: list[dict[str, Any]]
+    expanded: list[str]
+    receipt: str
+    stats: dict[str, Any]
+
+
+def _read_raw(session_dir: Path, bid: str) -> dict[str, Any]:
+    path = raw_path(session_dir, bid)
+    if not path.exists():
+        raise FoldError(f"block {bid} has no raw copy (folds/{bid}.json): it was folded by an older fh-fold, so it "
+                        f"cannot be restored automatically. Its full text is in {FOLDS_DIRNAME}/{bid}.md and "
+                        f"`fh-fold show {bid}` prints the block.")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise FoldError(f"the raw copy folds/{bid}.json is unreadable ({exc}); nothing was written.")
+    if not isinstance(data, dict) or not isinstance(data.get("items", data.get("blocks")), list):
+        raise FoldError(f"the raw copy folds/{bid}.json is not in the expected shape; nothing was written.")
+    return data
+
+
+def _parts_for(session_dir: Path, bid: str) -> list[dict[str, Any]]:
+    """The transcript items a block expands back into: raw items for a fold, the merged block items for a merge."""
+    data = _read_raw(session_dir, bid)
+    kind = data.get("kind")
+    parts = data.get("blocks") if kind == "merge" else data.get("items")
+    if not isinstance(parts, list) or not parts or not all(isinstance(x, dict) for x in parts):
+        raise FoldError(f"the raw copy folds/{bid}.json holds no items; nothing was written.")
+    return list(parts)
+
+
+def _raw_block_ids(session_dir: Path, bid: str) -> list[str]:
+    data = _read_raw(session_dir, bid)
+    if data.get("kind") != "merge":
+        return []
+    return [block_id(b) for b in data.get("blocks") or [] if is_block(b)]
+
+
+def _contains(session_dir: Path, root_bid: str, target: str, seen: set[str] | None = None) -> bool:
+    """True when the raw copy of merge root_bid directly or transitively holds block target."""
+    seen = set() if seen is None else seen
+    if root_bid in seen:
+        return False
+    seen.add(root_bid)
+    try:
+        kids = _raw_block_ids(session_dir, root_bid)
+    except FoldError:
+        return False
+    if target in kids:
+        return True
+    return any(_contains(session_dir, k, target, seen) for k in kids if k.startswith("M"))
+
+
+def _expand_one(session_dir: Path, items: list[dict[str, Any]], bid: str) -> list[dict[str, Any]]:
+    pos = next((i for i, it in enumerate(items) if is_block(it) and block_id(it) == bid), None)
+    if pos is None:
+        raise FoldError(f"no such block in the transcript: {bid}")
+    parts = _parts_for(session_dir, bid)
+    return items[:pos] + parts + items[pos + 1:]
+
+
+def _restore_plan(session_dir: Path, items: list[dict[str, Any]], bid: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Compute (new_items, expanded) that put block bid's raw content back. A merge holding bid is expanded first."""
+    expanded: list[str] = []
+    cur = list(items)
+    while True:
+        ids = [block_id(it) for it in cur if is_block(it)]
+        if bid in ids:
+            break
+        holder = next((it for it in cur if is_block(it) and block_id(it).startswith("M")
+                       and _contains(session_dir, block_id(it), bid)), None)
+        if holder is None:
+            raise FoldError(f"no such block in the transcript: {bid} (blocks: {', '.join(ids) or 'none'}). "
+                            "It may already have been restored or merged away.")
+        cur = _expand_one(session_dir, cur, block_id(holder))
+        expanded.append(block_id(holder))
+    cur = _expand_one(session_dir, cur, bid)
+    expanded.append(bid)
+    bad = verify_items(cur)
+    if bad:
+        raise FoldError("refusing to restore: the result would not be a valid conversation: " + "; ".join(bad[:3]))
+    return cur, expanded
+
+
+def restore_block(session_dir: Path, block: str, *, dry_run: bool = False,
+                  at: str | None = None) -> RestoreResult:
+    """Put the raw content of a fold block (or the merged blocks of a merge block) back in place of the block."""
+    session_dir = Path(session_dir)
+    bid = (block if isinstance(block, str) else block_id(block)).strip().upper()
+    at = at or utcnow()
+    path = transcript_path(session_dir)
+    if dry_run:
+        _, items = load_transcript(path)
+        new_items, expanded = _restore_plan(session_dir, items, bid)
+    else:
+        with session_lock(session_dir):
+            _, items = load_transcript(path)
+            new_items, expanded = _restore_plan(session_dir, items, bid)
+            entry = {"block": bid, "at": at, "expanded": expanded, "items_before": len(items),
+                     "items_after": len(new_items)}
+            write_transcript(path, new_items)
+            state = load_state(session_dir)
+            state["restores"] = list(state.get("restores") or []) + [entry]
+            state["history"] = list(state.get("history") or []) + [
+                {"op": "restore", "block": bid, "at": at, "expanded": expanded}]
+            save_state(session_dir, state)
+    head = "DRY RUN — nothing written. " if dry_run else ""
+    via = f" (expanded {', '.join(expanded[:-1])} first)" if len(expanded) > 1 else ""
+    rest = expanded[-1]
+    parts = _parts_for(session_dir, rest) if not dry_run or raw_path(session_dir, rest).exists() else []
+    kind = "raw items" if len(expanded) == 1 and rest.startswith("B") else "items"
+    receipt = (f"{head}restored {rest}{via}: {len(parts)} {kind} put back in place of the block. "
+               f"Transcript {len(items)} -> {len(new_items)} items.")
+    stats = {"block": bid, "at": at, "expanded": expanded, "items_before": len(items),
+             "items_after": len(new_items)}
+    return RestoreResult(block_id=bid, items=new_items, expanded=expanded, receipt=receipt, stats=stats)
+
+
+def undo_candidate(session_dir: Path, items: list[dict[str, Any]]) -> str | None:
+    """The block id `fh-fold undo` would restore: the last fold/merge in history still in the transcript with a
+    raw copy, else the last block in the transcript that has a raw copy."""
+    state = load_state(session_dir)
+    present = [block_id(it) for it in items if is_block(it)]
+    for h in reversed(state.get("history") or []):
+        if h.get("op") in ("fold", "merge") and h.get("block") in present and raw_path(session_dir, h["block"]).exists():
+            return h["block"]
+    for bid in reversed(present):
+        if raw_path(session_dir, bid).exists():
+            return bid
+    return None
+
+
+def undo_last(session_dir: Path, *, dry_run: bool = False, at: str | None = None) -> RestoreResult:
+    """Undo the most recent fold (or merge) step by restoring the block it produced."""
+    session_dir = Path(session_dir)
+    _, items = load_transcript(transcript_path(session_dir))
+    bid = undo_candidate(session_dir, items)
+    if bid is None:
+        raise FoldError("nothing to undo: no block in this session has a raw copy to restore "
+                        "(pre-0.6 folds cannot be undone; their text is in folds/<block>.md and `fh-fold show <block>`).")
+    res = restore_block(session_dir, bid, dry_run=dry_run, at=at)
+    res.receipt = res.receipt.replace("restored ", "undid the last fold step — restored ", 1) if not res.receipt.startswith("DRY RUN") else res.receipt.replace("restored ", "undo would restore ", 1)
+    return res
 
 
 # ---- the nudge and the gate ------------------------------------------------------------------------------------ #
@@ -1028,6 +1274,7 @@ def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[st
         "blocks": [{"id": b, "index": i} for i, b in an.blocks], "stack_tokens_est": an.stack_tokens,
         "merge_due": merge_due(an, cfg), "merge_hint_tokens": int(cfg.get("merge_hint_tokens") or 0),
         "budget_tokens": int(cfg.get("budget_tokens") or 0), "nudge_due": nudge_due(an, cfg, state),
+        "next_block": an.next_id, "can_undo": undo_candidate(session_dir, items),
         "next_block": an.next_id, "archive_dir": (session_dir / FOLDS_DIRNAME).as_posix(), "state": state,
         "config": cfg,
     }
@@ -1058,6 +1305,8 @@ def status_text(session_dir: Path, cfg: dict[str, Any] | None = None) -> str:
         out.append(line)
     else:
         out.append("blocks: none")
+    if d.get("can_undo"):
+        out.append(f"undo: fh-fold undo restores {d['can_undo']} (raw copy on disk)")
     integ = d.get("integration") or {}
     if integ.get("mode"):
         out.append(f"integration: {integ.get('mode')} · FreeHand {integ.get('freehand') or '?'}"

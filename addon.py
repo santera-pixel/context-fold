@@ -14,7 +14,7 @@ CAPABILITY = (
     "- CLI fh-fold: context folding for long sessions. `fh-fold status` shows the foldable raw span, the fold "
     "blocks and the budget; `fh-fold apply` (digest on stdin or --digest-file) folds everything before the current "
     "request into one digest block and archives the folded text under the session's folds/ folder; `fh-fold merge` "
-    "combines blocks; `fh-fold selftest` checks the runtime integration. When a [fold] notice appears in the transcript, follow it."
+    "combines blocks; `fh-fold restore B0001` or `fh-fold undo` put a folded block's raw items back; `fh-fold selftest` checks the runtime integration. When a [fold] notice appears in the transcript, follow it."
 )
 
 

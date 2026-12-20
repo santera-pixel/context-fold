@@ -261,3 +261,15 @@ Setup: the five core files were restored to the stock 0.1.5 copies from `/tmp/fh
   `{ok: true, folds: 10, context: {used: 102063, window: 256000, pct_left: 60.1}, …}`, stderr empty.
 
 Reproduce: `fh-fold selftest` (PASS), `python -m unittest discover -s tests` (88 tests).
+
+## 10. Restore, undo, locked apply (0.6.0)
+
+- Offline: `python -m unittest discover -s tests` → 112 tests OK (88 before + 24 `tests/test_restore.py`).
+- Live CLI on a throwaway copy of session `20261220-143119-6ce192` (`test-rt-*` under `~/.freehand/sessions`, removed after):
+  - `fh-fold restore B0013` on a 0.5.0 block → exit 1, "block B0013 has no raw copy (folds/B0013.json) … `fh-fold show B0013`", transcript untouched. `fh-fold undo` on the copy → exit 1 "nothing to undo".
+  - `fh-fold apply` (new block B0014, 11 items, ~3.1K tokens) → `folds/B0014.json` written, state row `raw: folds/B0014.json`, transcript 82 → 72; `fh-fold status` shows `undo: fh-fold undo restores B0014`.
+  - `fh-fold restore B0014` → 72 → 82 items, `restore exact: True` vs the pre-fold transcript.
+  - apply again → `fh-fold undo` → "undid the last fold step — restored B0014: 11 raw items put back", `undo exact: True`.
+  - `fh-fold merge B0012-B0013` → `M0002` (children digest blocks in `folds/M0002.json`); `fh-fold undo` → "restored M0002: 2 items", B0012 and B0013 back.
+  - `folds/state.json` history tail: `[('fold','B0014'), ('restore','B0014'), ('fold','B0014'), ('restore','B0014')]`.
+- The lock is per-session (`folds/.lock`); lock exclusion and concurrent apply are covered by tests (two threads, barrier, exactly one B0001 and one "transcript changed while folding" refusal).

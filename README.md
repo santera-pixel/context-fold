@@ -191,6 +191,8 @@ fh-fold status [--json]        what Fold sees: foldable span, kept exchange, blo
 fh-fold apply [--dry-run]      fold the foldable span; digest on stdin (heredoc) or --digest/--digest-file
 fh-fold merge B0001-B0002      tier-2 merge of adjacent blocks; digest on stdin
 fh-fold show B0001             print a block or its archive header
+fh-fold restore B0001          put a fold block's raw items back in place of the block (a merge holding it is unwrapped first)
+fh-fold undo                   restore the block produced by the most recent fold or merge
 fh-fold selftest [--json]      check the runtime wrappers, manifest hooks, fh-fold on PATH, and both behaviours
 fh-fold enable | disable       unmute / mute this session
 fh-fold config                 resolved settings and where they came from
@@ -198,6 +200,12 @@ fh-fold config                 resolved settings and where they came from
 
 `--session DIR` (before or after the command; with `freehand fold` put it after, e.g. `freehand fold status --session DIR`) — or nothing at all: `$FREEHAND_SESSION` is set by FreeHand for every
 bash command the model runs.
+
+## Restore and undo (0.6.0)
+
+Every fold and merge now writes a raw copy beside its archive: `folds/B0001.json` holds the exact items the block replaced (`folds/M0001.json` holds the merged blocks). `fh-fold restore B0001` puts them back in place of the block; if B0001 was swallowed by a merge, the merge is unwrapped first (nested merges too). `fh-fold undo` picks the last fold/merge still in the transcript and restores it; a restore is itself recorded in `folds/state.json` history so a second `undo` walks further back. `--dry-run` shows the effect and writes nothing.
+
+Writes are now atomic and exclusive: `folds/.lock` (msvcrt on Windows, flock elsewhere) serializes apply/merge/restore, and apply/merge re-read the transcript under the lock, refusing with "the transcript changed while folding" if it moved. Order inside the lock is raw copy → archive → transcript → state, each via temp file + rename, so a kill at any point leaves either the old transcript or the new one and undo falls back to the last block with a raw copy if the state row was lost. Blocks folded before 0.6.0 have no raw copy: `fh-fold restore` says so and points at `folds/<block>.md` / `fh-fold show`.
 
 ## Measured on live runs
 
@@ -278,13 +286,14 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 | `addon.json` | manifest: `pre_bash`, `post_turn`, `on_session_start`, `before_compaction` hooks, `fh-fold` launcher, web assets |
 | `addon.py` | registration: installs the runtime bridge, capability line, `freehand fold` command and the `fold` workbench action |
 | `corebridge.py` | the runtime bridge: `session.refresh_capabilities`, `hooks.attach`, `Agent.compact_context` wrappers (fail-open), the in-flight write guard, static integration detection and `selftest()` |
-| `foldlib.py` | the engine: analysis, fold, merge, archive rendering, notices, gate, status (stdlib only) |
+| `foldlib.py` | the engine: analysis, fold, merge, raw copies + restore + undo, locking, archive rendering, notices, gate, status (stdlib only) |
 | `fold.py` | `fh-fold` command line |
 | `hook.py` | the four hook entry points (reads the JSON event on stdin) |
 | `foldweb.py` | Fold telemetry: journal `model_call` rows + fold state → the panel payload (`/api/workbench/fold`) |
 | `web/fold-panel.js` · `.css` | the chip under the composer and its popover |
 | `config.json` | default settings |
 | `tests/test_foldlib.py` · `tests/test_foldweb.py` · `tests/test_index.py` | 67 offline tests (38 engine + 17 telemetry + 12 fold index; no FreeHand, no network) |
+| `tests/test_restore.py` | 24 tests: fold/merge round trip exact, restore inside (nested) merges, undo chain + stale-history fallback, no/corrupt raw copy, crash simulations, lock exclusion, concurrent apply, status `can_undo` |
 | `tests/test_corebridge.py` | 21 bridge tests: 19 with stand-in modules, 2 against the real installed FreeHand (registry installs the wrappers; `hooks.attach` + `Agent.compact_context` run the real hook subprocess on a temp session) |
 | `patches/freehand-0.1.5-context-fold.patch` | optional: the same three core changes as a file patch (frozen prompt head on resume, `before_compaction` hook, compaction deferral) |
 | `docs/DESIGN.md` | why the fold is shaped this way |

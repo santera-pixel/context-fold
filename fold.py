@@ -8,6 +8,8 @@
     fh-fold apply --digest-file PATH       same, digest from a file
     fh-fold merge B0001-B0003 <<'...'      tier 2: adjacent blocks into one block that digests them
     fh-fold show B0001                     print a block's digest
+    fh-fold restore B0001 [--dry-run]      put a fold block's raw items back in place of the block
+    fh-fold undo [--dry-run]               restore the block produced by the most recent fold or merge
     fh-fold selftest                       check the integration with this FreeHand (wrappers, hooks, fh-fold)
     fh-fold disable | enable               mute / unmute Context Fold for this session
     fh-fold config                         effective settings and file locations
@@ -67,6 +69,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("show", help="print a block's digest")
     p.add_argument("block")
 
+    p = sub.add_parser("restore", help="put a fold block's raw items back in place of the block (undo one fold)")
+    p.add_argument("block")
+    p.add_argument("--dry-run", action="store_true", help="show what would happen; write nothing")
+
+    p = sub.add_parser("undo", help="restore the block produced by the most recent fold or merge")
+    p.add_argument("--dry-run", action="store_true", help="show what would happen; write nothing")
+
     p = sub.add_parser("selftest", help="check the runtime integration, hooks and fh-fold on this install")
     p.add_argument("--json", action="store_true", help="machine-readable report")
     sub.add_parser("enable", help="unmute Context Fold for this session")
@@ -105,6 +114,12 @@ def run(args: argparse.Namespace) -> int:
                 return 0
         print(f"fh-fold: no block {args.block} in this transcript")
         return 1
+    if args.cmd == "restore":
+        print(fl.restore_block(session, args.block, dry_run=args.dry_run).receipt)
+        return 0
+    if args.cmd == "undo":
+        print(fl.undo_last(session, dry_run=args.dry_run).receipt)
+        return 0
     if args.cmd in ("enable", "disable"):
         fl.set_disabled(session, args.cmd == "disable")
         print(f"context-fold {'muted' if args.cmd == 'disable' else 'active'} for session {session.name}")
