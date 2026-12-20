@@ -41,6 +41,10 @@ DEFAULTS: dict[str, Any] = {
     "gate_max_blocks": 6,
     "compact_veto_max": 3,
     "auto_index": True,
+    "proactive_pct": 85,
+    "proactive_cap_pct": 30,
+    "gate_allow": [],
+    "gate_ttl_s": 300,
 }
 
 
@@ -138,10 +142,64 @@ def is_note(item: Any) -> bool:
     return isinstance(item, dict) and item.get("role") == "user" and item_text(item).startswith(NOTE_PREFIX)
 
 
+IMAGE_PART_TYPES = ("input_image", "image", "image_url")
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+
+def _image_parts(content: list[Any]) -> int:
+    n = 0
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if str(part.get("type") or "").lower() not in IMAGE_PART_TYPES:
+            continue
+        if part.get("image_url") or part.get("url") or part.get("data") or part.get("source"):
+            n += 1
+    return n
+
+
+def _label_text(content: list[Any]) -> str:
+    labels = []
+    for part in content:
+        if isinstance(part, dict) and str(part.get("type") or "").lower() == "text":
+            labels.append(str(part.get("text") or ""))
+    return "; ".join(labels)
+
+
+def _is_image_label(seg: str, truncated: bool = False) -> bool:
+    if not seg or seg != seg.strip() or any(c in seg for c in "/\\:*?\"<>|"):
+        return False
+    low = seg.lower()
+    if low.endswith(IMAGE_SUFFIXES) and len(seg) > low.rfind("."):
+        return True
+    return truncated and len(seg) >= 2
+
+
+def is_attachment(item: Any) -> bool:
+    """A pure image attachment written by "freehand see": a user item whose text is only bare image file names
+    ("shot.png" or "a.png; b.png", joined by "; " and cut at 400 chars) next to the image parts. It carries no
+    request, so it must never move the fold cut nor be kept in the raw tail."""
+    if not isinstance(item, dict) or item.get("role") != "user":
+        return False
+    content = item.get("content")
+    if not isinstance(content, list) or not _image_parts(content):
+        return False
+    text = _label_text(content)
+    if not text or len(text) > 400 or chr(10) in text or chr(13) in text or chr(9) in text:
+        return False
+    segs = text.split("; ")
+    cut = len(text) == 400
+    for i, seg in enumerate(segs):
+        if not _is_image_label(seg, truncated=cut and i == len(segs) - 1):
+            return False
+    return True
+
+
 def is_request(item: Any) -> bool:
-    """A real user request: a user-role item that is not a fold block, a fold notice or a harness note."""
+    """A real user request: a user-role item that is not a fold block, a fold notice, a harness note or a bare
+    image attachment."""
     return (isinstance(item, dict) and item.get("role") == "user"
-            and not is_block(item) and not is_nudge(item) and not is_note(item))
+            and not is_block(item) and not is_nudge(item) and not is_note(item) and not is_attachment(item))
 
 
 def item_chars(item: dict[str, Any]) -> int:
@@ -646,6 +704,7 @@ def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = N
             state["history"] = list(state.get("history") or []) + [{"op": "fold", "block": bid, "at": at}]
             state["gate_streak"] = 0
             state["compact_vetoes"] = 0
+            state["gate_since"] = None
             state["last_nudge_tokens"] = 0
             save_state(session_dir, state)
     receipt = fold_receipt(stats, an, dry_run=dry_run, archive_abs=archive_abs.as_posix(), cfg=cfg,
@@ -809,6 +868,7 @@ def merge_blocks(session_dir: Path, ids: Sequence[str], *, digest: str, cfg: dic
             state["history"] = list(state.get("history") or []) + [{"op": "merge", "block": mid, "at": at}]
             state["gate_streak"] = 0
             state["compact_vetoes"] = 0
+            state["gate_since"] = None
             save_state(session_dir, state)
     receipt = (f"{'DRY RUN — nothing written. ' if dry_run else ''}merged blocks {', '.join(ids)} into {mid}: "
                f"~{fmt_k(tokens)} tokens of digests replaced by a {len(digest)}-char digest. "
@@ -969,17 +1029,121 @@ def undo_last(session_dir: Path, *, dry_run: bool = False, at: str | None = None
 
 # ---- the nudge and the gate ------------------------------------------------------------------------------------ #
 
-def nudge_due(an: Analysis, cfg: dict[str, Any], state: dict[str, Any]) -> bool:
+HARNESS_CTX_RE = re.compile(r"turn .*?context ([0-9,]+) / ([0-9,]+) tokens")
+
+
+def _age_seconds(ts: Any) -> float | None:
+    """Seconds since an ISO-8601 UTC timestamp written by utcnow(), or None when it is missing or unreadable."""
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        then = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return (datetime.now(timezone.utc) - then).total_seconds()
+
+
+def session_window(session_dir: Path | None, cfg: dict[str, Any]) -> int:
+    """The model's context window in tokens: cfg context_window, else the session config.json value, else 0."""
+    try:
+        win = int(cfg.get("context_window") or 0)
+    except (TypeError, ValueError):
+        win = 0
+    if win > 0 or session_dir is None:
+        return max(win, 0)
+    try:
+        data = json.loads((Path(session_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    md = data.get("model_defaults")
+    for c in (data.get("context_window"), md.get("context_window") if isinstance(md, dict) else None):
+        try:
+            c = int(c or 0)
+        except (TypeError, ValueError):
+            c = 0
+        if c > 0:
+            return c
+    return 0
+
+
+def context_usage(items: Sequence[dict[str, Any]], an: Analysis, cfg: dict[str, Any],
+                  session_dir: Path | None = None) -> tuple[int, int]:
+    """(used, window) tokens for the proactive trigger. used is the harness's own last context note while that
+    note is newer than the newest fold block (it counts the system prompt and tools, so it is more accurate than
+    our estimate); otherwise it is the estimate of the whole transcript."""
+    window = session_window(session_dir, cfg)
+    used = 0
+    last_note = -1
+    last_block = -1
+    for i, it in enumerate(items):
+        if is_block(it):
+            last_block = i
+        elif is_note(it) and isinstance(it.get("content"), str):
+            m = HARNESS_CTX_RE.search(it["content"])
+            if m:
+                try:
+                    used = int(m.group(1).replace(",", ""))
+                    window = window or int(m.group(2).replace(",", ""))
+                    last_note = i
+                except ValueError:
+                    pass
+    if last_note < 0 or last_block > last_note:
+        used = an.total_tokens
+    return used, window
+
+
+def fold_due(an: Analysis, cfg: dict[str, Any], used: int = 0, window: int = 0) -> str | None:
+    """Why a fold is due now, or None: over the fold budget; the context is over the proactive limit
+    (proactive_pct of the window); or the foldable span is over the proactive fold cap (proactive_cap_pct of the
+    window, never more than the budget)."""
+    if not cfg.get("enabled", True) or an.cut is None or not an.foldable:
+        return None
+    toks = an.foldable_tokens
+    budget = int(cfg.get("budget_tokens") or 0)
+    if budget and toks >= budget:
+        return f"over the fold budget ({fmt_k(budget)})"
+    if toks < int(cfg.get("min_fold_tokens") or 0) or window <= 0:
+        return None
+    try:
+        pct = float(cfg.get("proactive_pct") or 0)
+        cap_pct = float(cfg.get("proactive_cap_pct") or 0)
+    except (TypeError, ValueError):
+        return None
+    if pct and used >= window * pct / 100.0:
+        share = int(round(100.0 * used / window))
+        return f"over the proactive limit: the context is {share}% full ({fmt_k(used)} of {fmt_k(window)} tokens)"
+    if cap_pct:
+        cap = window * cap_pct / 100.0
+        if budget:
+            cap = min(cap, float(budget))
+        if toks >= cap:
+            return f"over the proactive fold cap ({fmt_k(toks)} of a {fmt_k(window)} token window)"
+    return None
+
+
+def fold_due_for(session_dir: Path | None, items: Sequence[dict[str, Any]] | None,
+                 an: Analysis, cfg: dict[str, Any]) -> str | None:
+    """fold_due() with the harness's reported context usage when a transcript is at hand."""
+    if not cfg.get("enabled", True) or an.cut is None or not an.foldable:
+        return None
+    used, window = context_usage(items, an, cfg, session_dir) if items is not None else (0, 0)
+    return fold_due(an, cfg, used, window)
+
+
+def nudge_due(an: Analysis, cfg: dict[str, Any], state: dict[str, Any], reason: str | None = None) -> bool:
     """True when a [fold] notice should be appended now: a fold is due and the span grew since the last notice,
     or the block stack is over its merge budget and that merge has not been announced yet."""
     if not cfg.get("enabled", True):
         return False
-    if an.cut is not None and an.foldable:
+    if reason is None:
+        reason = fold_due_for(None, None, an, cfg)
+    if reason:
         toks = an.foldable_tokens
-        if toks >= int(cfg.get("budget_tokens") or 0):
-            last = int(state.get("last_nudge_tokens") or 0)
-            if not last or toks >= last * float(cfg.get("remind_growth") or 1.2):
-                return True
+        last = int(state.get("last_nudge_tokens") or 0)
+        if not last or toks >= last * float(cfg.get("remind_growth") or 1.2):
+            return True
     mids = merge_due(an, cfg)
     return bool(mids) and state.get("last_merge_nudge") != ",".join(mids)
 
@@ -997,20 +1161,21 @@ def _merge_hint(an: Analysis, cfg: dict[str, Any], bid: str, extra_tokens: int =
     if len(ids) < 3:
         return ""
     return (f"\nThe block stack is ~{fmt_k(an.stack_tokens)} tokens across {len(ids) - 1} blocks: after the fold receipt, "
-            f"merge the older blocks in the same reply with a second bash call: fh-fold merge {ids[0]}-{ids[-2]} "
+            f"merge the older blocks in the same reply with a second bash call: fh-fold merge {_merge_spec(ids[:-1])} "
             f"<<'FOLDMERGE' ... FOLDMERGE (a digest of those digests, same format).")
 
 
-def nudge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any]) -> str:
+def nudge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any], reason: str = "") -> str:
     """The end-of-turn notice: appended to the transcript when a turn ends with a fold due. The model reads it at the
     end of the conversation (the position it acts on) and folds before starting the next request."""
     first, last = an.foldable[0], an.foldable[-1]
     budget = int(cfg.get("budget_tokens") or 0)
     bid = an.next_id
     archive_rel = f"{FOLDS_DIRNAME}/{bid}.md"
+    why = reason or f"over the fold budget ({fmt_k(budget)})"
     return (
         f"[fold] REQUIRED NOW — do this before anything else. Your context holds ~{fmt_k(an.foldable_tokens)} tokens of "
-        f"finished turns (transcript items {first}–{last}) that are over the fold budget ({fmt_k(budget)}) and must be "
+        f"finished turns (transcript items {first}–{last}) that are {why} and must be "
         f"folded. Your very next tool call must be exactly this bash command (one call):\n"
         f"\n"
         f"fh-fold apply <<'FOLDDIGEST'\n"
@@ -1026,14 +1191,15 @@ def nudge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict
     )
 
 
-def gate_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any]) -> str:
+def gate_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any], reason: str = "") -> str:
     """The pre_bash refusal: short enough for the harness's 1000-char hook reason. It is the tool result the model
     reads right after its blocked command, the position it acts on."""
     first, last = an.foldable[0], an.foldable[-1]
     bid = an.next_id
+    why = reason or f"over the fold budget ({fmt_k(int(cfg.get('budget_tokens') or 0))})"
     return (
         f"context fold due: your command was NOT run. ~{fmt_k(an.foldable_tokens)} tokens of finished turns "
-        f"(transcript items {first}–{last}) are over the fold budget and must be folded first. Your very next tool "
+        f"(transcript items {first}–{last}) are {why} and must be folded first. Your very next tool "
         f"call must be this bash command (one call):\n"
         f"\n"
         f"fh-fold apply <<'FOLDDIGEST'\n"
@@ -1099,23 +1265,37 @@ def merge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], ids: Sequen
 FOLD_CMD_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\./)?fh-fold\b")
 
 
-def is_fold_command(command: str) -> bool:
-    """A command that may run even when a fold is due: fh-fold itself (it is what applies the fold)."""
-    return bool(FOLD_CMD_RE.match(command or ""))
+def is_fold_command(command: str, cfg: dict[str, Any] | None = None) -> bool:
+    """A command that may run even when a fold is due: fh-fold itself (it is what applies the fold) or one that
+    matches a configured gate_allow regex (re.search). An invalid regex is ignored."""
+    if FOLD_CMD_RE.match(command or ""):
+        return True
+    for pat in (cfg or {}).get("gate_allow") or []:
+        try:
+            if re.search(str(pat), command or ""):
+                return True
+        except re.error:
+            continue
+    return False
 
 
 def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None = None) -> str | None:
-    """The pre_bash decision: the refusal text when the command must be blocked (fold first, else merge), else None."""
+    """The pre_bash decision: the refusal text when the command must be blocked (fold first, else merge), else None.
+    Hardened: FH_FOLD_GATE=0 is a kill switch; gate_allow regexes pass; a gate older than gate_ttl_s expires
+    (one command is let through, then the gate re-arms); gate_max_blocks is the safety valve."""
     session_dir = Path(session_dir)
     cfg = cfg or load_config(session_dir)
-    if not cfg.get("enabled", True) or disabled(session_dir) or is_fold_command(command):
+    if not cfg.get("enabled", True) or disabled(session_dir) or is_fold_command(command, cfg):
+        return None
+    if os.environ.get("FH_FOLD_GATE", "").strip().lower() in ("0", "off", "false", "no"):
         return None
     path = transcript_path(session_dir)
     budget = int(cfg.get("budget_tokens") or 0)
     merge_at = int(cfg.get("merge_hint_tokens") or 0) or 10 ** 9
+    min_fold = int(cfg.get("min_fold_tokens") or 0) or 10 ** 9
     try:
-        if path.stat().st_size < min(budget, merge_at) * float(cfg.get("chars_per_token") or 4.0):
-            return None                      # far too small to be over either budget: no need to parse it
+        if path.stat().st_size < min(budget, merge_at, min_fold) * float(cfg.get("chars_per_token") or 4.0):
+            return None                      # far too small to be over any budget: no need to parse it
     except OSError:
         return None
     try:
@@ -1123,19 +1303,38 @@ def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None
     except (OSError, FoldError, ValueError):
         return None
     an = analyze(items, cfg)
-    fold_ready = an.cut is not None and bool(an.foldable) and an.foldable_tokens >= budget
+    reason = fold_due_for(session_dir, items, an, cfg)
+    fold_ready = bool(reason)
     merge_ids = None if fold_ready else merge_due(an, cfg)
     if not fold_ready and not merge_ids:
         return None
     state = load_state(session_dir)
-    cap = int(cfg.get("gate_max_blocks") or 0)
-    if cap and int(state.get("gate_streak") or 0) >= cap:
-        state["gate_bypass"] = int(state.get("gate_bypass") or 0) + 1       # safety valve: never lock the model out
+    ttl = int(cfg.get("gate_ttl_s") or 0)
+    since = state.get("gate_since")
+    age = _age_seconds(since)
+    if ttl and since and age is not None and age > ttl:
+        state["gate_bypass"] = int(state.get("gate_bypass") or 0) + 1       # expired: let one command run
+        state["gate_streak"] = 0
+        state["gate_since"] = None
+        state["last_gate_bypass_at"] = utcnow()
         try:
             save_state(session_dir, state)
         except OSError:
             pass
         return None
+    cap = int(cfg.get("gate_max_blocks") or 0)
+    if cap and int(state.get("gate_streak") or 0) >= cap:
+        state["gate_bypass"] = int(state.get("gate_bypass") or 0) + 1       # safety valve: never lock the model out
+        state["gate_streak"] = 0
+        state["gate_since"] = None
+        state["last_gate_bypass_at"] = utcnow()
+        try:
+            save_state(session_dir, state)
+        except OSError:
+            pass
+        return None
+    if not state.get("gate_streak"):
+        state["gate_since"] = utcnow()
     state["gate_blocks"] = int(state.get("gate_blocks") or 0) + 1
     state["gate_streak"] = int(state.get("gate_streak") or 0) + 1
     state["last_gate_at"] = utcnow()
@@ -1144,18 +1343,19 @@ def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None
     except OSError:
         pass
     if fold_ready:
-        return gate_text(session_dir, an, cfg, state)
+        return gate_text(session_dir, an, cfg, state, reason or "")
     return merge_text(session_dir, an, cfg, merge_ids or [], blocked=True)
 
 
-def compaction_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any]) -> str:
+def compaction_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any], reason: str = "") -> str:
     """The note the harness appends when it defers a compaction to Context Fold (the before_compaction hook)."""
     first, last = an.foldable[0], an.foldable[-1]
     bid = an.next_id
+    why = reason or f"over the fold budget ({fmt_k(int(cfg.get('budget_tokens') or 0))})"
     return (
         f"[harness] context compaction was deferred: Context Fold handles this session's context. "
-        f"~{fmt_k(an.foldable_tokens)} tokens of finished turns (transcript items {first}–{last}) are over the fold "
-        f"budget and must be folded. Your very next tool call must be this bash command (one call):\n\n"
+        f"~{fmt_k(an.foldable_tokens)} tokens of finished turns (transcript items {first}–{last}) are {why} "
+        f"and must be folded. Your very next tool call must be this bash command (one call):\n\n"
         f"fh-fold apply <<'FOLDDIGEST'\n"
         f"<{_span_spec(first, last)}>\n"
         f"FOLDDIGEST\n\n"
@@ -1179,6 +1379,7 @@ def compaction_decision(session_dir: Path, *, cfg: dict[str, Any] | None = None)
     an = analyze(items, cfg)
     if an.cut is None or not an.foldable or an.foldable_tokens < int(cfg.get("min_fold_tokens") or 0):
         return None                      # nothing worth folding: let compaction do its job
+    reason = fold_due_for(session_dir, items, an, cfg) or ""
     state = load_state(session_dir)
     cap = int(cfg.get("compact_veto_max") or 0)
     if cap and int(state.get("compact_vetoes") or 0) >= cap:
@@ -1189,7 +1390,7 @@ def compaction_decision(session_dir: Path, *, cfg: dict[str, Any] | None = None)
         save_state(session_dir, state)
     except OSError:
         pass
-    return compaction_text(session_dir, an, cfg, state)
+    return compaction_text(session_dir, an, cfg, state, reason)
 
 
 def maybe_nudge(session_dir: Path, *, cfg: dict[str, Any] | None = None, event: str = "") -> str | None:
@@ -1207,13 +1408,13 @@ def maybe_nudge(session_dir: Path, *, cfg: dict[str, Any] | None = None, event: 
         return None
     an = analyze(items, cfg)
     state = load_state(session_dir)
-    fold_ready = an.cut is not None and bool(an.foldable) and an.foldable_tokens >= int(cfg.get("budget_tokens") or 0)
+    reason = fold_due_for(session_dir, items, an, cfg)
     last = int(state.get("last_nudge_tokens") or 0)
-    fold_ready = fold_ready and (not last or an.foldable_tokens >= last * float(cfg.get("remind_growth") or 1.2))
+    fold_ready = bool(reason) and (not last or an.foldable_tokens >= last * float(cfg.get("remind_growth") or 1.2))
     mids = merge_due(an, cfg)
     merge_ready = bool(mids) and state.get("last_merge_nudge") != ",".join(mids or [])
     if fold_ready:
-        text = nudge_text(session_dir, an, cfg, state)
+        text = nudge_text(session_dir, an, cfg, state, reason or "")
         state["last_nudge_tokens"] = an.foldable_tokens
     elif merge_ready:
         text = merge_text(session_dir, an, cfg, mids or [], blocked=False)
@@ -1262,6 +1463,8 @@ def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[st
     _, items = load_transcript(transcript_path(session_dir))
     an = analyze(items, cfg)
     state = load_state(session_dir)
+    usage = context_usage(items, an, cfg, session_dir)
+    due = fold_due_for(session_dir, items, an, cfg)
     return {
         "integration": _integration(),
         "telemetry": _telemetry(session_dir),
@@ -1273,9 +1476,11 @@ def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[st
         "kept_tokens_est": an.kept_tokens,
         "blocks": [{"id": b, "index": i} for i, b in an.blocks], "stack_tokens_est": an.stack_tokens,
         "merge_due": merge_due(an, cfg), "merge_hint_tokens": int(cfg.get("merge_hint_tokens") or 0),
-        "budget_tokens": int(cfg.get("budget_tokens") or 0), "nudge_due": nudge_due(an, cfg, state),
+        "budget_tokens": int(cfg.get("budget_tokens") or 0), "fold_due": due,
+        "context_used_tokens": usage[0], "context_window_tokens": usage[1],
+        "nudge_due": nudge_due(an, cfg, state, due),
         "next_block": an.next_id, "can_undo": undo_candidate(session_dir, items),
-        "next_block": an.next_id, "archive_dir": (session_dir / FOLDS_DIRNAME).as_posix(), "state": state,
+        "archive_dir": (session_dir / FOLDS_DIRNAME).as_posix(), "state": state,
         "config": cfg,
     }
 
@@ -1295,6 +1500,9 @@ def status_text(session_dir: Path, cfg: dict[str, Any] | None = None) -> str:
                                                      else "not due")
         out.append(f"foldable span: items {a}–{b} · ~{fmt_k(d['foldable_tokens_est'])} tokens est. "
                    f"(budget {fmt_k(d['budget_tokens'])}; {due})")
+    if d.get("fold_due"):
+        out.append(f"fold due now: {d['fold_due']} · context {fmt_k(d.get('context_used_tokens') or 0)} / "
+                   f"{fmt_k(d.get('context_window_tokens') or 0)} tokens")
     out.append(f"kept raw: items {d['cut'] if d['cut'] is not None else '-'}–{d['items'] - 1} (the current exchange) · "
                f"~{fmt_k(d['kept_tokens_est'])} tokens est.")
     if d["blocks"]:

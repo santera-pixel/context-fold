@@ -182,6 +182,11 @@ Defaults ← `$FOLD_CONFIG` ← add-on `config.json` ← `<session>/folds/config
 | `digest_target_words` | `[300, 900]` | the size the directive asks the model for |
 | `gate_max_blocks` | `6` | safety valve: after this many consecutive refusals without a fold, let commands through again (`gate_bypass`) |
 | `compact_veto_max` | `3` | consecutive compaction vetoes without a fold before FreeHand's compaction is allowed to run |
+| `proactive_pct` | `85` | proactive fold: the context is this % full (harness context note, else estimate) → fold even under `budget_tokens` |
+| `proactive_cap_pct` | `30` | proactive fold: a foldable span over this % of the window (never more than `budget_tokens`) is folded |
+| `context_window` | `0` (auto) | context window in tokens; `0` reads `<session>/config.json` |
+| `gate_allow` | `[]` | regexes (`re.search`) for commands that may always run, even while a fold is due |
+| `gate_ttl_s` | `300` | a gate held this long from its first refusal expires: one command runs, then it re-arms |
 | `auto_index` | `true` | append the deterministic fold index (requests, commands, paths, tool errors) under every digest |
 
 ## CLI
@@ -200,6 +205,25 @@ fh-fold config                 resolved settings and where they came from
 
 `--session DIR` (before or after the command; with `freehand fold` put it after, e.g. `freehand fold status --session DIR`) — or nothing at all: `$FREEHAND_SESSION` is set by FreeHand for every
 bash command the model runs.
+
+## Autonomy (0.7.0)
+
+Three things Fold now decides on its own:
+
+- **Image attachments are not requests.** `freehand see` appends a user item whose text is only bare image file
+  names (`shot.png`, `a.png; b.png`, cut at 400 chars) next to the image parts. Fold classifies that shape
+  (`is_attachment`) and excludes it from `is_request`, so a screenshot no longer moves the fold cut: the cut stays
+  on the real request before it and the screenshot stays in the kept raw tail. A user message with prose and an
+  image is still a request.
+- **Proactive fold.** Besides `budget_tokens`, a fold is due when the harness's own context note
+  (`[harness] turn … context X / Y tokens`) shows the window is `proactive_pct`% full, or when the foldable span
+  is over `proactive_cap_pct`% of the window (capped at `budget_tokens`). The window comes from `context_window`,
+  else `<session>/config.json`; when the context note is older than the newest block, Fold falls back to its own
+  estimate. The notice, the gate refusal and the compaction veto all state the reason in their text.
+- **Gate hardening.** The pre_bash gate fails open by construction: a broken `foldlib` import or a missing
+  `fh-fold` (PATH, `FH_FOLD_BIN`, or `~/.freehand/bin`) makes `hook.py` exit 0; `FH_FOLD_GATE=0` is a runtime kill
+  switch; `gate_allow` regexes always pass (e.g. `["^ls( |$)", "git status"]`); and a gate held longer than
+  `gate_ttl_s` expires — one command runs, the streak resets, the gate re-arms.
 
 ## Restore and undo (0.6.0)
 

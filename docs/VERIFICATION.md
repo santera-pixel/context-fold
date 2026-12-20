@@ -273,3 +273,10 @@ Reproduce: `fh-fold selftest` (PASS), `python -m unittest discover -s tests` (88
   - `fh-fold merge B0012-B0013` → `M0002` (children digest blocks in `folds/M0002.json`); `fh-fold undo` → "restored M0002: 2 items", B0012 and B0013 back.
   - `folds/state.json` history tail: `[('fold','B0014'), ('restore','B0014'), ('fold','B0014'), ('restore','B0014')]`.
 - The lock is per-session (`folds/.lock`); lock exclusion and concurrent apply are covered by tests (two threads, barrier, exactly one B0001 and one "transcript changed while folding" refusal).
+
+
+## 11. Autonomy (0.7.0)
+
+- Offline: `python -m unittest discover -s tests` → 135 tests OK (112 before + 13 `TestAttachment`/`TestProactive`/`TestGateHardening` in `tests/test_foldlib.py` + 5 in `tests/test_hook.py`).
+- Incident that motivated the hook hardening: after an earlier patch mangled a literal in `foldlib.py`, `hook.py` crashed on import and the pre_bash hook failed closed for EVERY command including `fh-fold`; recovery needed a manual PowerShell repair. Now `tests/test_hook.py::test_broken_foldlib_fails_open` locks in exit 0 for that case, and `test_pre_bash_fails_open_without_fh_fold` / `test_compaction_fails_open_without_fh_fold` for a missing `fh-fold`.
+- Live: `fh-fold status` on session `20261220-143119-6ce192` (integration runtime, FreeHand 0.1.5), `fh-fold selftest` PASS.

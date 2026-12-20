@@ -465,3 +465,164 @@ class TestCompactionHandover(SessionCase):
         fl.compaction_decision(self.dir, cfg=cfg)
         fl.apply_fold(self.dir, digest=DIGEST, cfg=cfg, at="T1")
         self.assertEqual(fl.load_state(self.dir)["compact_vetoes"], 0)
+
+
+def attachment(*names):
+    """What "freehand see" appends: bare image file names in a text part next to the image parts."""
+    return {"role": "user", "content": [{"type": "text", "text": "; ".join(names)},
+                                        {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "high"}]}
+
+
+class TestAttachment(SessionCase):
+    def test_single_and_multi_labels_are_attachments(self):
+        self.assertTrue(fl.is_attachment(attachment("shot.png")))
+        self.assertTrue(fl.is_attachment(attachment("a.png", "b.jpg")))
+        self.assertTrue(fl.is_attachment(attachment("my shot 2.webp")))
+        self.assertFalse(fl.is_request(attachment("shot.png")))
+
+    def test_truncated_long_label_is_an_attachment(self):
+        att = attachment("x" * 500)
+        att["content"][0]["text"] = att["content"][0]["text"][:400]     # see cuts the label list at 400 chars
+        self.assertEqual(len(att["content"][0]["text"]), 400)
+        self.assertTrue(fl.is_attachment(att))
+
+    def test_prose_with_image_stays_a_request(self):
+        it = {"role": "user", "content": [{"type": "text", "text": "look at this screenshot and fix the button"},
+                                          {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}
+        self.assertFalse(fl.is_attachment(it))
+        self.assertTrue(fl.is_request(it))
+        self.assertTrue(fl.is_request(user("here")))
+
+    def test_label_must_be_bare_image_files(self):
+        self.assertFalse(fl.is_attachment(attachment("report.pdf")))
+        self.assertFalse(fl.is_attachment(attachment("C:/temp/shot.png")))
+        self.assertFalse(fl.is_attachment({"role": "assistant", "content": attachment("a.png")["content"]}))
+        self.assertFalse(fl.is_attachment({"role": "user", "content": [{"type": "text", "text": "shot.png"}]}))
+
+    def test_screenshot_reply_keeps_the_cut_on_the_request(self):
+        self.write(turn("a") * 4 + [user("now"), attachment("v2-drawer.png"), assistant("ok")])
+        cfg = dict(self.cfg, budget_tokens=300)
+        an = fl.analyze(self.items(), cfg)
+        self.assertEqual(self.items()[an.cut]["content"], "now")
+        res = fl.apply_fold(self.dir, digest=DIGEST, cfg=cfg, at="T1")
+        self.assertIn("block B0001", res.receipt)
+
+    def test_attachment_before_the_cut_is_foldable(self):
+        items = turn("a") * 4 + [attachment("mid.png"), user("now"), assistant("ok")]
+        self.write(items)
+        an = fl.analyze(self.items(), dict(self.cfg, budget_tokens=300))
+        self.assertEqual(self.items()[an.cut]["content"], "now")
+        self.assertIn(len(items) - 3, an.foldable)
+
+
+class TestProactive(SessionCase):
+    def test_context_usage_reads_the_harness_note(self):
+        items = turn("a") * 4 + [note("turn 9 | context 91,000 / 100,000 tokens | total in 1 | $0"), user("now")]
+        an = fl.analyze(items, self.cfg)
+        used, window = fl.context_usage(items, an, self.cfg, self.dir)
+        self.assertEqual((used, window), (91000, 100000))
+
+    def test_window_comes_from_the_session_config(self):
+        (self.dir / "config.json").write_text(json.dumps({"context_window": 256000}), encoding="utf-8")
+        items = turn("a") * 4 + [user("now")]
+        an = fl.analyze(items, self.cfg)
+        self.assertEqual(fl.context_usage(items, an, self.cfg, self.dir), (an.total_tokens, 256000))
+
+    def test_proactive_limit_triggers_fold_due(self):
+        cfg = dict(self.cfg, budget_tokens=100000, proactive_pct=85, proactive_cap_pct=30)
+        items = turn("a") * 4 + [note("turn 9 | context 91,000 / 100,000 tokens | x"), user("now")]
+        self.write(items)
+        an = fl.analyze(items, cfg)
+        reason = fl.fold_due_for(self.dir, items, an, cfg)
+        self.assertIsNotNone(reason)
+        self.assertIn("proactive limit", reason)
+        self.assertIn("91%", reason)
+
+    def test_proactive_cap_triggers(self):
+        cfg = dict(self.cfg, budget_tokens=100000, proactive_pct=85, proactive_cap_pct=5, context_window=2000)
+        items = turn("a") * 4 + [user("now")]
+        self.write(items)
+        an = fl.analyze(items, cfg)
+        self.assertLess(an.foldable_tokens, 100000)
+        self.assertGreaterEqual(an.foldable_tokens, 100)
+        reason = fl.fold_due_for(self.dir, items, an, cfg)
+        self.assertIsNotNone(reason)
+        self.assertIn("proactive fold cap", reason)
+
+    def test_not_due_when_the_window_is_roomy(self):
+        cfg = dict(self.cfg, budget_tokens=100000, proactive_pct=85, proactive_cap_pct=30, context_window=100000)
+        items = turn("a") * 4 + [user("now")]
+        self.write(items)
+        an = fl.analyze(items, cfg)
+        self.assertIsNone(fl.fold_due_for(self.dir, items, an, cfg))
+
+    def test_proactive_fold_drives_nudge_gate_and_compaction(self):
+        cfg = dict(self.cfg, budget_tokens=100000, proactive_pct=85, proactive_cap_pct=30, compact_veto_max=2)
+        self.write(turn("a") * 4 + [note("turn 9 | context 91,000 / 100,000 tokens | x"), user("now"), assistant("ok")])
+        text = fl.maybe_nudge(self.dir, cfg=cfg)
+        self.assertIsNotNone(text)
+        self.assertIn("proactive limit", text)
+        self.assertIsNotNone(fl.gate_decision(self.dir, "ls", cfg=cfg))
+        self.assertIsNotNone(fl.compaction_decision(self.dir, cfg=cfg))
+
+    def test_stale_note_is_ignored(self):
+        cfg = dict(self.cfg, budget_tokens=100000, proactive_pct=85, proactive_cap_pct=30, context_window=100000)
+        items = (turn("a") * 2 + [note("turn 9 | context 91,000 / 100,000 tokens | x"),
+                                  {"role": "user", "content": "[fold block B0009] old digest of earlier work"},
+                                  user("now")])
+        self.write(items)
+        an = fl.analyze(self.items(), cfg)
+        used, _ = fl.context_usage(self.items(), an, cfg, self.dir)
+        self.assertEqual(used, an.total_tokens)
+        self.assertIsNone(fl.fold_due_for(self.dir, self.items(), an, cfg))
+
+
+class TestGateHardening(SessionCase):
+    def _due(self):
+        self.write(turn("a") * 4 + [user("now"), assistant("ok")])
+        return dict(self.cfg, budget_tokens=300, gate_max_blocks=0)
+
+    def test_gate_allow_regex_passes_the_command(self):
+        cfg = dict(self._due(), gate_allow=["^ls( |$)", "git status"])
+        self.assertIsNone(fl.gate_decision(self.dir, "ls -la", cfg=cfg))
+        self.assertIsNone(fl.gate_decision(self.dir, "cd x && git status", cfg=cfg))
+        self.assertIsNotNone(fl.gate_decision(self.dir, "rm -rf build", cfg=cfg))
+        self.assertIsNotNone(fl.gate_decision(self.dir, "ls -la", cfg=self._due()))
+
+    def test_invalid_allow_regex_is_ignored(self):
+        cfg = dict(self._due(), gate_allow=["(unclosed"])
+        self.assertIsNotNone(fl.gate_decision(self.dir, "ls", cfg=cfg))
+
+    def test_expired_gate_lets_one_command_through(self):
+        cfg = dict(self._due(), gate_ttl_s=60)
+        self.assertIsNotNone(fl.gate_decision(self.dir, "ls", cfg=cfg))
+        st = fl.load_state(self.dir)
+        self.assertTrue(st.get("gate_since"))
+        st["gate_since"] = "2020-01-01T00:00:00Z"
+        fl.save_state(self.dir, st)
+        self.assertIsNone(fl.gate_decision(self.dir, "ls", cfg=cfg))       # expired: one command runs
+        st = fl.load_state(self.dir)
+        self.assertEqual(st["gate_streak"], 0)
+        self.assertIsNone(st["gate_since"])
+        self.assertEqual(st["gate_bypass"], 1)
+        self.assertIsNotNone(fl.gate_decision(self.dir, "ls", cfg=cfg))    # the gate re-arms
+
+    def test_kill_switch_env(self):
+        import os
+        cfg = self._due()
+        old = os.environ.get("FH_FOLD_GATE")
+        os.environ["FH_FOLD_GATE"] = "0"
+        try:
+            self.assertIsNone(fl.gate_decision(self.dir, "ls", cfg=cfg))
+        finally:
+            if old is None:
+                os.environ.pop("FH_FOLD_GATE", None)
+            else:
+                os.environ["FH_FOLD_GATE"] = old
+
+    def test_fold_resets_gate_since(self):
+        cfg = dict(self._due(), gate_ttl_s=60)
+        self.assertIsNotNone(fl.gate_decision(self.dir, "ls", cfg=cfg))
+        self.assertTrue(fl.load_state(self.dir).get("gate_since"))
+        fl.apply_fold(self.dir, digest=DIGEST, cfg=dict(self.cfg, budget_tokens=300), at="T1")
+        self.assertIsNone(fl.load_state(self.dir).get("gate_since"))
