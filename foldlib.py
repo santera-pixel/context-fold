@@ -572,6 +572,52 @@ class FoldResult:
     stats: dict[str, Any]
 
 
+def _clip_title(line: str, limit: int = 80) -> str:
+    """Match FreeHand's session title clipping: at most 80 chars, cut at a word, with an ellipsis."""
+    if len(line) <= limit:
+        return line
+    cut = line[:limit - 1]
+    space = cut.rfind(" ")
+    if space > limit // 2:
+        cut = cut[:space]
+    return cut.rstrip(" ,;:-") + chr(8230)
+
+
+def _session_title_text(session_dir: Path) -> str:
+    """The person's first message from messages.json (FreeHand's record of what they typed), first line only."""
+    try:
+        records = json.loads((Path(session_dir) / "messages.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    for rec in records if isinstance(records, list) else []:
+        text = rec.get("text") if isinstance(rec, dict) else None
+        if isinstance(text, str) and text.strip():
+            line = text.strip().splitlines()[0].strip()
+            return _clip_title(line) if line else ""
+    return ""
+
+
+def ensure_session_title(session_dir: Path) -> str | None:
+    """FreeHand shows a session with no stored title under the first user message in transcript.json. A fold
+    replaces that message with a [fold block ...] header, which would turn the session's name in the sidebar into
+    the fold header. Store the person's real first line in session.json (the field FreeHand's own set_title uses)
+    before that happens. An existing title is never touched. Returns the title written, or None."""
+    session_dir = Path(session_dir)
+    path = session_dir / "session.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("title"):
+        return None
+    title = _session_title_text(session_dir)
+    if not title:
+        return None
+    data["title"] = title
+    atomic_write_text(path, json.dumps(data, indent=1) + chr(10))
+    return title
+
+
 def check_digest(digest: str, cfg: dict[str, Any], an: Analysis | None, force: bool = False) -> str:
     digest = (digest or "").strip()
     if not digest:
@@ -753,6 +799,7 @@ def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = N
                 raise FoldError("the transcript changed while folding; nothing was written. Run the fold again.")
             stats["raw"] = write_raw_fold(session_dir, bid, at=at, items=[items[i] for i in an.foldable])
             atomic_write_text(archive_abs, archive)
+            ensure_session_title(session_dir)
             write_transcript(path, new_items)
             state = load_state(session_dir)
             state["folds"] = list(state.get("folds") or []) + [stats]
@@ -917,6 +964,7 @@ def merge_blocks(session_dir: Path, ids: Sequence[str], *, digest: str, cfg: dic
                 raise FoldError("the transcript changed while merging; nothing was written. Run the merge again.")
             stats["raw"] = write_raw_merge(session_dir, mid, at=at, ids=ids, blocks=merged_items)
             atomic_write_text(archive_abs, archive)
+            ensure_session_title(session_dir)
             write_transcript(path, new_items)
             state = load_state(session_dir)
             state["merges"] = list(state.get("merges") or []) + [stats]

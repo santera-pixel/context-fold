@@ -316,6 +316,44 @@ class TestVerify(unittest.TestCase):
         self.assertTrue(any("without a result" in e for e in errs))
 
 
+
+class TestSessionTitle(SessionCase):
+    def _session(self, messages, title=None):
+        sj = {"id": self.dir.name, "cwd": str(self.dir), "created": "2026-01-01T00:00:00+0000"}
+        if title is not None:
+            sj["title"] = title
+        (self.dir / "session.json").write_text(json.dumps(sj), encoding="utf-8")
+        if messages is not None:
+            (self.dir / "messages.json").write_text(json.dumps(
+                [{"items": 0, "text": m, "time": 1.0} for m in messages]), encoding="utf-8")
+
+    def test_fold_keeps_the_real_first_message_as_the_session_title(self):
+        long = "please refactor the quokka store and " + " ".join("word" + str(i) for i in range(30))
+        self._session([long, "second message"])
+        self.write(turn("a") + [user("now do C"), assistant("on it")])
+        fl.apply_fold(self.dir, digest=DIGEST, cfg=self.cfg, at="2026-01-01T00:00:00Z")
+        self.assertTrue(fl.is_block(self.items()[0]))            # the first message is now a fold header
+        data = json.loads((self.dir / "session.json").read_text(encoding="utf-8"))
+        self.assertTrue(data["title"].startswith("please refactor the quokka store"))
+        self.assertLessEqual(len(data["title"]), 80)
+        self.assertTrue(data["title"].endswith(fl._clip_title(long)[-1]))
+        self.assertEqual(data["title"], fl._clip_title(long))
+
+    def test_existing_title_is_never_overwritten(self):
+        self._session(["first message"], title="my name for it")
+        self.write(turn("a") + [user("now do C"), assistant("on it")])
+        fl.apply_fold(self.dir, digest=DIGEST, cfg=self.cfg, at="2026-01-01T00:00:00Z")
+        data = json.loads((self.dir / "session.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["title"], "my name for it")
+
+    def test_no_messages_means_no_title_is_invented(self):
+        self._session(None)
+        self.write(turn("a") + [user("now do C"), assistant("on it")])
+        fl.apply_fold(self.dir, digest=DIGEST, cfg=self.cfg, at="2026-01-01T00:00:00Z")
+        data = json.loads((self.dir / "session.json").read_text(encoding="utf-8"))
+        self.assertNotIn("title", data)
+
+
 if __name__ == "__main__":
     unittest.main()
 
