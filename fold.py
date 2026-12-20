@@ -8,6 +8,7 @@
     fh-fold apply --digest-file PATH       same, digest from a file
     fh-fold merge B0001-B0003 <<'...'      tier 2: adjacent blocks into one block that digests them
     fh-fold show B0001                     print a block's digest
+    fh-fold selftest                       check the integration with this FreeHand (wrappers, hooks, fh-fold)
     fh-fold disable | enable               mute / unmute Context Fold for this session
     fh-fold config                         effective settings and file locations
 """
@@ -66,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("show", help="print a block's digest")
     p.add_argument("block")
 
+    p = sub.add_parser("selftest", help="check the runtime integration, hooks and fh-fold on this install")
+    p.add_argument("--json", action="store_true", help="machine-readable report")
     sub.add_parser("enable", help="unmute Context Fold for this session")
     sub.add_parser("disable", help="mute Context Fold for this session (no [fold] notices)")
     sub.add_parser("config", help="effective settings and file locations")
@@ -73,6 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.cmd == "selftest":
+        import corebridge
+        res = corebridge.selftest()
+        print(json.dumps(res, indent=1, ensure_ascii=False, default=str) if args.json else corebridge.selftest_text(res))
+        return 0 if res.get("ok") else 1
     session = fl.resolve_session(args.session)
     if args.cmd == "status":
         if args.json:

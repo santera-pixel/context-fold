@@ -27,6 +27,7 @@ after    [ system+tools ][ B0001 digest ][ B0002 digest ][ request 9 ][ current 
 | `fh-fold` binary | `status · apply · merge · show · enable · disable · config` |
 | `freehand fold` | the same CLI registered as an add-on command |
 | `before_compaction` hook | if a fold is due, vetoes FreeHand's compaction and hands the model the fold directive instead (after `compact_veto_max` vetoes compaction runs as a last resort) |
+| runtime bridge (`corebridge.py`) | wraps `hooks.attach`, `Agent.compact_context` and `session.refresh_capabilities` in-process when the add-on loads: the compaction veto and the frozen prompt head work on stock FreeHand 0.1.5 with no file edits |
 | `fold` workbench action + web assets | the Fold chip and popover on the shared rail under the composer (`foldweb.py`, `web/fold-panel.js`, `web/fold-panel.css`) |
 | capability line | tells the model what `fh-fold` is and that `[fold]` notices must be followed |
 
@@ -34,19 +35,30 @@ The harness needs no patch for folding: hooks may edit `<session>/transcript.jso
 FreeHand adopts the edit (`load_transcript_if_edited`, journal `transcript_edit`) and keeps the in-flight turn's
 items.
 
-Two core FreeHand changes are what make Fold a full replacement and keep the prompt head frozen (0.1.5):
+No FreeHand file is edited (0.5.0). FreeHand loads every enabled add-on's `addon.py` in its own process when it
+first builds the capability list (`freehand.addons.Registry._load`), and the `freehand` CLI does that at start-up
+(`addons.add_cli` in `main`), so `addon.py` calls `corebridge.install()` there. It wraps three stock 0.1.5 functions
+on the already-imported modules; each wrapper checks the signature it replaces and fails open (delegates to the
+original) if FreeHand changes shape:
 
-- `before_compaction` hook event + `before_compaction_hook` in `runtime/agent.py compact_context()`: a non-zero
-  hook exit skips compaction for this request, appends the hook's text as a note and journals
-  `compaction_deferred`; `force=True` (overflow) still compacts.
-- `session.capability_update()`: when FreeHand used to call `refresh_capabilities` on resume it rewrote
-  `prompt.md` (the head of every request → a full cache miss). Now the prompt stays frozen and only the
-  added/removed capability lines are appended as a `[harness]` note (journal `capabilities_note`).
+- `hooks.attach` — also wires `agent.before_compaction_hook` (a blocking `run_event("before_compaction", …)`).
+- `Agent.compact_context` — at the threshold (and not `force`) asks that hook; a note vetoes this compaction:
+  `append_note`, `save_transcript`, journal `compaction_deferred`, return `False`. `force=True` (overflow) and a
+  silent hook compact exactly as stock did.
+- `session.refresh_capabilities` — `prompt.md` is the head of every request, so it is never rewritten: the
+  added/removed capability lines become a `[harness]` tail note (journal `capabilities_note`) and the function
+  returns `False` (the caller does not reload the prompt). When install runs from inside the stock function (a
+  process that did not go through the CLI, e.g. importing `freehand.control` directly), a short-lived
+  `Path.write_bytes` guard suppresses that one `prompt.md` write, delivers the note and wires the compaction hook
+  onto the agent found on the call stack.
 
-The patch is in [`patches/freehand-0.1.5-context-fold.patch`](patches/freehand-0.1.5-context-fold.patch) and applies
-with `git apply -p1` from the site-packages folder that contains `freehand/` (it is a plain unified diff; MSYS
-`patch` refuses its CRLF line endings). Without the patch, folding still works; compaction is not replaced and a
-resumed session whose capabilities changed still loses its prompt cache from the top.
+`fh-fold selftest` imports FreeHand in-process, loads the add-on, checks all three wrappers are live, checks the
+manifest hooks and `fh-fold` on PATH, and runs each wrapper on throwaway data (a temp session for the capability
+note, a stub agent for the deferred compaction). `fh-fold status` prints the integration mode read from files:
+`runtime` (wrappers on stock FreeHand), `patched-file` (0.1.5 with the optional patch), `mixed` or `none`.
+
+`patches/freehand-0.1.5-context-fold.patch` holds the same three changes as file edits, kept for reference and for
+an upstream PR; installing it is optional and not needed for anything above.
 
 ## How a fold happens
 
@@ -92,8 +104,9 @@ telemetry the Fold panel draws.
 
 ## Replacing compaction
 
-When FreeHand is about to compact (its threshold is crossed and `force` is false), the `before_compaction` hook is
-asked first. If Fold has something to fold, `compaction_decision()` returns the directive: the harness appends it
+The runtime bridge provides the `before_compaction` event and the deferral on stock FreeHand (with the optional
+patch the same logic lives in `runtime/agent.py`). When FreeHand is about to compact (its threshold is crossed and
+`force` is false), the `before_compaction` hook is asked first. If Fold has something to fold, `compaction_decision()` returns the directive: the harness appends it
 as a note, journals `compaction_deferred`, and lets the request run on the unchanged conversation. The model then
 folds with `fh-fold apply` and the next request carries the shorter context. `compact_vetoes` is counted per
 session, reset on every apply or merge, and after `compact_veto_max` (3) vetoes without a fold the veto stops and
@@ -101,7 +114,9 @@ FreeHand compacts — an overflow (`force=True`) always compacts. A muted or dis
 
 Verified live (session `20261220-175458-69430a`, compaction threshold 3,000): `compaction_deferred` at turn 4
 (5,330 tokens vs limit 3,000), the model folded 9 items into B0001, and the two later compactions that did run met
-a transcript with nothing foldable left.
+a transcript with nothing foldable left. Re-verified on stock FreeHand 0.1.5 with only the add-on installed
+(`tests/test_corebridge.py::TestRealFreeHand`, and `fh-fold selftest`): a stub agent over threshold gets the note,
+the saved transcript and the `compaction_deferred` journal entry, and `force=True` still compacts.
 
 ## The Fold panel
 
@@ -142,6 +157,7 @@ Copy this folder to `~/.freehand/addons/context-fold`, then:
 freehand addons doctor context-fold
 freehand addons reload            # or restart FreeHand
 fh-fold config                    # shows the resolved settings
+fh-fold selftest                  # checks the runtime bridge on this FreeHand (expect: PASS, integration runtime)
 ```
 
 Only the Python standard library is used. `fh-fold` is written as a launcher into `~/.freehand/bin` by the add-on
@@ -175,6 +191,7 @@ fh-fold status [--json]        what Fold sees: foldable span, kept exchange, blo
 fh-fold apply [--dry-run]      fold the foldable span; digest on stdin (heredoc) or --digest/--digest-file
 fh-fold merge B0001-B0002      tier-2 merge of adjacent blocks; digest on stdin
 fh-fold show B0001             print a block or its archive header
+fh-fold selftest [--json]      check the runtime wrappers, manifest hooks, fh-fold on PATH, and both behaviours
 fh-fold enable | disable       unmute / mute this session
 fh-fold config                 resolved settings and where they came from
 ```
@@ -259,7 +276,8 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 | File | Purpose |
 |---|---|
 | `addon.json` | manifest: `pre_bash`, `post_turn`, `on_session_start`, `before_compaction` hooks, `fh-fold` launcher, web assets |
-| `addon.py` | registration: capability line, `freehand fold` command and the `fold` workbench action |
+| `addon.py` | registration: installs the runtime bridge, capability line, `freehand fold` command and the `fold` workbench action |
+| `corebridge.py` | the runtime bridge: `session.refresh_capabilities`, `hooks.attach`, `Agent.compact_context` wrappers (fail-open), the in-flight write guard, static integration detection and `selftest()` |
 | `foldlib.py` | the engine: analysis, fold, merge, archive rendering, notices, gate, status (stdlib only) |
 | `fold.py` | `fh-fold` command line |
 | `hook.py` | the four hook entry points (reads the JSON event on stdin) |
@@ -267,7 +285,8 @@ Details, trace tables and the probe scripts are in `docs/VERIFICATION.md`; the r
 | `web/fold-panel.js` · `.css` | the chip under the composer and its popover |
 | `config.json` | default settings |
 | `tests/test_foldlib.py` · `tests/test_foldweb.py` · `tests/test_index.py` | 67 offline tests (38 engine + 17 telemetry + 12 fold index; no FreeHand, no network) |
-| `patches/freehand-0.1.5-context-fold.patch` | the two core changes: frozen prompt head on resume, `before_compaction` hook |
+| `tests/test_corebridge.py` | 21 bridge tests: 19 with stand-in modules, 2 against the real installed FreeHand (registry installs the wrappers; `hooks.attach` + `Agent.compact_context` run the real hook subprocess on a temp session) |
+| `patches/freehand-0.1.5-context-fold.patch` | optional: the same three core changes as a file patch (frozen prompt head on resume, `before_compaction` hook, compaction deferral) |
 | `docs/DESIGN.md` | why the fold is shaped this way |
 | `docs/VERIFICATION.md` | the measurements behind the numbers above |
 
@@ -283,9 +302,14 @@ Run the tests with `python -m unittest discover -s tests` from this folder.
   (~0.0003–0.0005 $ per fold) — far less than a separate summarizer call on the same context would cost.
 - Folding cannot help against a provider that does not pin caches; it only makes the prompt head stable enough to
   hit when the provider does.
-- The prompt head only stays frozen with the core patch above; on unpatched FreeHand a resumed session whose
-  capabilities changed calls `refresh_capabilities` and rewrites `prompt.md` (one full cache miss).
-- The compaction veto needs the patched FreeHand too (the `before_compaction` event does not exist in 0.1.5).
+- The frozen prompt head and the compaction veto rely on the stock function shapes of FreeHand 0.1.5
+  (`refresh_capabilities(d, cwd, project)`, `hooks.attach(agent, session_dir, cwd)`, `Agent.compact_context(*, force)`).
+  If a future FreeHand renames or reshapes them, the wrapper fails open (folding still works, `prompt.md` is
+  rewritten on a capability change again, compaction is not deferred); `fh-fold selftest` and `fh-fold status`
+  report which wrappers are live and the integration mode.
+- The bridge installs when the add-on loads in a process; every `freehand` command loads add-ons at start-up. A
+  process that imports `freehand.control` / `freehand.ui` directly without the CLI is covered by the in-flight
+  write guard (resume note + compaction hook wired on that agent).
 - Shell-free turns (no bash call) are still folded by the end-of-turn notice, and an attached image message
   (`freehand see`) counts as a user request, so it moves the fold cut to just after itself.
 

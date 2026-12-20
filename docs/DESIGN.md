@@ -158,3 +158,47 @@ previous conversation.
 - **What was deliberately not added.** Mid-exchange folding (see the first point), self-healing of a lost
   transcript edit (the raw items are still there, so the gate simply fires again and the model folds again), and
   per-item truncation of oversized tool results (the exchange is in flight; editing it is the same hazard).
+
+## The runtime bridge: zero core edits (0.5.0)
+
+Through 0.4.x the frozen prompt head and the compaction veto needed three edits in `site-packages/freehand`
+(`session.capability_update`, `hooks.EVENTS` + `hooks.attach`, `Agent.compact_context`). Those edits are a
+liability: a FreeHand upgrade overwrites them, a fresh install does not have them, and the add-on's value depends on
+a file the person has to patch by hand.
+
+FreeHand already loads add-on code in-process: `Registry._load` execs `addon.py` and calls `register(api)` the first
+time capabilities are built — and the `freehand` CLI builds its parser (`addons.add_cli(sub)`) at start-up of every
+command, before any session exists. `addon.py::register` therefore calls `corebridge.install()`, which replaces
+three module-level objects in the running process:
+
+| Stock object | Wrapper | What changes |
+|---|---|---|
+| `hooks.attach(agent, session_dir, cwd)` | calls the original, then sets `agent.before_compaction_hook` | the `before_compaction` event exists on stock 0.1.5 |
+| `Agent.compact_context(self, *, force)` | pre-checks threshold via `runtime.compaction.settings/context_tokens/threshold`; asks the hook; a note → `append_note`, `save_transcript`, journal `compaction_deferred`, return False | compaction is deferred to Fold exactly as the patched version did; `force=True` and a silent hook delegate to the original |
+| `session.refresh_capabilities(d, cwd, project=True)` | computes the added/removed `- ` capability lines, appends them as a `[harness]` note to the remembered agent (or the transcript), returns False | `prompt.md` is never rewritten; the caller does not reload the prompt |
+
+Why this is safe:
+
+- **Signatures are checked before wrapping.** If a stock function is missing or its parameter names differ, that
+  wrapper is skipped (`install()` records it in `state()["errors"]`) and the original keeps running. A wrapper's
+  own body is guarded too: an unexpected exception in the pre-check falls through to the original method; a failing
+  capability diff returns False (the prompt stays frozen and nothing is delivered) rather than rewriting the prompt.
+- **Hook text is filtered.** `run_event(..., blocking=True)` returns any non-zero hook's stderr as the reason; only
+  text that looks like a note (`[harness]`, `[fold]` or the deferral prefix) vetoes compaction, so a timed-out or
+  crashing hook cannot replace a directive with a traceback.
+- **The agent is remembered weakly.** `hooks.attach` stores the agent in a `WeakValueDictionary` keyed by the
+  resolved session dir; `refresh_capabilities` looks it up. No agent → the note goes to `transcript.json` as a user
+  item, the channel the fold notices already use.
+- **The in-flight write guard** covers the one path where the add-on loads *inside* the stock
+  `refresh_capabilities` call (a process that imports `freehand.control` / `freehand.ui` directly instead of going
+  through the CLI): the call frame is already past the wrapper and would write `prompt.md` at its end. `install()`
+  walks the stack, captures `(d, cwd, project)` and the agent, and wraps `pathlib.Path.write_bytes` for 3 seconds:
+  a `prompt.md` write to that session dir is suppressed (the note is delivered, the hook wired) and the function
+  returns `len(data)` so the caller's "changed → reload" path reloads the same, unchanged prompt from disk.
+- **Idempotent** across `addons.reload()`: already-wrapped functions report as installed.
+
+`integration_static()` (a file read, no import) classifies the install for `fh-fold status`: `runtime` (stock +
+bridge), `patched-file` (all three edits present), `mixed`, `none`. `fh-fold selftest` is the live check: wrappers
+marked on the real modules, manifest hook events, `fh-fold` on PATH, a temp-session capability diff that leaves
+`prompt.md` byte-identical and lands as a tail note, and a stub agent over the threshold that is deferred with a
+note and a journal row.

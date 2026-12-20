@@ -235,3 +235,29 @@ for r in recs:
         print(r['n'], r['keep'], r['items'], u.get('input_tokens'), cd)
 "
 ```
+
+## 9. Runtime bridge on stock FreeHand 0.1.5 (0.5.0)
+
+Setup: the five core files were restored to the stock 0.1.5 copies from `/tmp/fh-orig` (`session.py`, `hooks.py`,
+`ui.py`, `control.py`, `runtime/agent.py`; `diff -q` clean). Only the add-on was installed.
+
+- `fh-fold selftest` → PASS, `integration: runtime · FreeHand 0.1.5`: 14 checks ok, among them `resume keeps
+  prompt.md frozen`, `capability diff delivered as a tail note`, `compaction threshold defers to Fold`.
+- `fh-fold status` → `integration: runtime · FreeHand 0.1.5`; `status --json` has `integration.mode == "runtime"`,
+  `patched == []`, `runtime == true`.
+- Offline suite: 88 tests pass (`67` existing + `21` in `tests/test_corebridge.py`, including 2 against the real
+  installed FreeHand: `test_registry_installs_wrappers_and_selftest_passes` and
+  `test_end_to_end_resume_note_and_compaction_deferral`, which builds a real `Agent` on a temp session under
+  `~/.freehand/sessions`, runs the real `hooks.attach` → `run_event("before_compaction")` → `hook.py` subprocess
+  and gets `compaction_deferred` with the note in `transcript.json` and `compact_vetoes: 1` in `folds/state.json`).
+- Live resume through `freehand.control.Controller` (copy of session `20261220-143119-6ce192` with a fake removed
+  capability line in `prompt.md`), both orders:
+  - app order (registry already built): `prompt_frozen: true`, 181 → 182 items (one `[harness] capabilities
+    changed …` note), journal `capabilities_note`, `prompt_reloads: 0`, 3/3 wrappers installed, hook wired.
+  - guard order (no pre-load; install happens inside stock `refresh_capabilities`): `prompt_frozen: true`, note
+    delivered to the agent found on the stack, journal `capabilities_note`, `prompt_reloads: 0`, hook wired on
+    that agent (`hook_wired: true`).
+- Throwaway `freehand web --port 8793` on stock FreeHand: `GET /?token=…` → 200, `POST /api/workbench/fold` →
+  `{ok: true, folds: 10, context: {used: 102063, window: 256000, pct_left: 60.1}, …}`, stderr empty.
+
+Reproduce: `fh-fold selftest` (PASS), `python -m unittest discover -s tests` (88 tests).

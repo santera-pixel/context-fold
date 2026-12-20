@@ -1,8 +1,9 @@
 """Context Fold — FreeHand add-on entry.
 
 Registers one capability line (so the model knows the command exists from its first turn) and the
-`freehand fold ...` command. The working parts are foldlib.py (pure logic), fold.py (the fh-fold CLI the model calls
-through bash) and hook.py (the post_turn / on_session_start notice).
+`freehand fold ...` command, and installs the runtime bridge (corebridge.py: session/hook/agent wrappers, no
+site-packages edits). The working parts are foldlib.py (pure logic), fold.py (the fh-fold CLI the model calls
+through bash), hook.py (the hook events) and corebridge.py (the in-process integration).
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ CAPABILITY = (
     "- CLI fh-fold: context folding for long sessions. `fh-fold status` shows the foldable raw span, the fold "
     "blocks and the budget; `fh-fold apply` (digest on stdin or --digest-file) folds everything before the current "
     "request into one digest block and archives the folded text under the session's folds/ folder; `fh-fold merge` "
-    "combines blocks. When a [fold] notice appears in the transcript, follow it."
+    "combines blocks; `fh-fold selftest` checks the runtime integration. When a [fold] notice appears in the transcript, follow it."
 )
 
 
@@ -26,7 +27,21 @@ def _fold_panel(data) -> object:
     return foldweb.panel(str(data.get("session") or ""))
 
 
+def _install_bridge() -> None:
+    """Install the in-process runtime wrappers (corebridge.py): a tail note instead of a prompt.md rewrite on
+    resume, the before_compaction hook, and compaction deferred to Fold. Stock FreeHand needs no file edits."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import corebridge
+        corebridge.install()
+    except Exception:  # noqa: BLE001 - the add-on still works through its hooks and CLI without the bridge
+        pass
+
+
 def register(api) -> None:
+    _install_bridge()
     api.capability_line(lambda: CAPABILITY)
     api.workbench_action("fold", _fold_panel)
 

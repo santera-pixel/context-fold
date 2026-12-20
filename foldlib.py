@@ -1000,6 +1000,16 @@ def _telemetry(session_dir: Path) -> dict[str, Any] | None:
     return {"context": d.get("context") or {}, "last_fold": ({k: last.get(k) for k in keys} if last else None)}
 
 
+def _integration() -> dict[str, Any]:
+    """Which integration the installed FreeHand files allow: runtime (wrappers, no core edits), patched-file, mixed,
+    none. Read from files only; None when corebridge.py is absent."""
+    try:
+        import corebridge
+        return corebridge.integration_static()
+    except Exception:  # noqa: BLE001 - status must not depend on the bridge module
+        return None
+
+
 def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     session_dir = Path(session_dir)
     cfg = cfg or load_config(session_dir)
@@ -1007,6 +1017,7 @@ def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[st
     an = analyze(items, cfg)
     state = load_state(session_dir)
     return {
+        "integration": _integration(),
         "telemetry": _telemetry(session_dir),
         "session": session_dir.name, "dir": session_dir.as_posix(), "enabled": bool(cfg.get("enabled", True)),
         "disabled_marker": disabled(session_dir),
@@ -1047,6 +1058,11 @@ def status_text(session_dir: Path, cfg: dict[str, Any] | None = None) -> str:
         out.append(line)
     else:
         out.append("blocks: none")
+    integ = d.get("integration") or {}
+    if integ.get("mode"):
+        out.append(f"integration: {integ.get('mode')} · FreeHand {integ.get('freehand') or '?'}"
+                   + (f" · patched files: {', '.join(integ.get('patched') or [])}" if integ.get("patched") else "")
+                   + ("" if integ.get("mode") in ("runtime", "patched-file") else " · run `fh-fold selftest`"))
     out.append(f"next block: {d['next_block']} · archive dir: {d['archive_dir']}")
     tel = d.get("telemetry") or {}
     last = tel.get("last_fold")
