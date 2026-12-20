@@ -13,6 +13,7 @@ from typing import Any
 import foldlib as fl
 
 BASELINE_CALLS = 5      # calls before a fold that set its "ordinary" cache hit
+HISTORY_ROWS = 20
 SERIES_CALLS = 60       # calls drawn in the chart
 
 
@@ -155,6 +156,29 @@ def panel(sid: str, directory: Path | None = None) -> dict[str, Any]:
     window = int(window) if isinstance(window, (int, float)) and window > 0 else 0
     used = int(meta.get("last_context_tokens") or 0)
     remaining = max(window - used, 0) if window else 0
+    history = []
+    for f in folds:
+        history.append({"op": "fold", "block": f.get("block"), "at": f.get("at"), "items": f.get("items"),
+                        "tokens": f.get("tokens"), "chars": f.get("digest_chars"), "archive": f.get("archive"),
+                        "hit": f.get("hit"), "baseline_hit": f.get("baseline_hit"),
+                        "recovered": f.get("recovered"), "recovered_calls": f.get("recovered_calls")})
+    for m in merges[-20:]:
+        if isinstance(m, dict):
+            history.append({"op": "merge", "block": m.get("block"), "at": m.get("at"), "items": m.get("items"),
+                            "tokens": m.get("tokens"), "chars": m.get("digest_chars"),
+                            "ids": m.get("merged") or m.get("ids") or [],
+                            "archive": m.get("archive")})
+    history = [h for h in history if h.get("block")]
+    history.sort(key=lambda h: str(h.get("at") or ""))
+    history = history[-HISTORY_ROWS:]
+    try:
+        alarms = fl.alarms_summary(state, limit=6)
+    except Exception:  # noqa: BLE001 - an older state.json has no alarms
+        alarms = {"total": 0, "by_kind": {}, "recent": [], "last": None}
+    try:
+        health = fl.block_health(directory)
+    except Exception:  # noqa: BLE001 - health must not break the panel
+        health = {"ok": True, "problems": []}
     series = [{"n": i + 1, "turn": r["turn"], "hit": r["hit"], "input": r["input"], "cached": r["cached"],
                "mark": "fold" if (i + 1) in marks else None} for i, r in enumerate(rows)][-SERIES_CALLS:]
     return {
@@ -167,4 +191,5 @@ def panel(sid: str, directory: Path | None = None) -> dict[str, Any]:
         "last_fold": folds[-1] if folds else None, "fold_list": folds,
         "series": series,
         "series_total": len(rows),
+        "history": history, "alarms": alarms, "health": health,
     }

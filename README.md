@@ -135,6 +135,9 @@ height when a chip hides, so the composer never moves. Session changes are follo
   before the fold), and what the hit was before
 - **hit back after** — calls and turns until the cache returned to its ordinary state
 - **context window** — used / window / left, from `.state/meta.json` and the session config
+- **history** — the last 8 folds and merges (newest first): block, tokens folded, hit, calls to recover, time
+- **alarms** — the latest gate refusal, gate bypass, nudge or compaction defer, with counts by kind
+- a health warning when a block's archive or merge raw copy is missing (`fh-fold verify` for details)
 - a bar chart of cache hit per call (last 60), the fold call in amber, with a 90% guide line
 
 Everything is read-only and computed by `foldweb.py` from `folds/state.json` and the journal's `model_call` rows.
@@ -196,6 +199,8 @@ fh-fold status [--json]        what Fold sees: foldable span, kept exchange, blo
 fh-fold apply [--dry-run]      fold the foldable span; digest on stdin (heredoc) or --digest/--digest-file
 fh-fold merge B0001-B0002      tier-2 merge of adjacent blocks; digest on stdin
 fh-fold show B0001             print a block or its archive header
+fh-fold find PATTERN           search every archive line and block digest (--regex, --case-sensitive, --context N, --limit N, --json)
+fh-fold verify [BLOCK]         audit digests, archives, raw copies, restorability and state (--json; rc 1 on problems)
 fh-fold restore B0001          put a fold block's raw items back in place of the block (a merge holding it is unwrapped first)
 fh-fold undo                   restore the block produced by the most recent fold or merge
 fh-fold selftest [--json]      check the runtime wrappers, manifest hooks, fh-fold on PATH, and both behaviours
@@ -224,6 +229,27 @@ Three things Fold now decides on its own:
   `fh-fold` (PATH, `FH_FOLD_BIN`, or `~/.freehand/bin`) makes `hook.py` exit 0; `FH_FOLD_GATE=0` is a runtime kill
   switch; `gate_allow` regexes always pass (e.g. `["^ls( |$)", "git status"]`); and a gate held longer than
   `gate_ttl_s` expires — one command runs, the streak resets, the gate re-arms.
+
+## Recall, verify and alarms (0.8.0)
+
+- **`fh-fold find PATTERN`** searches every `folds/*.md` archive line by line and then the block digests in the
+  transcript. An archive hit prints the path and the archive's own line number (`folds/B0016.md:000246  [B0016]
+  item 10 · assistant`), optional context lines (`--context N`), the matching line (cut at 240 chars with an
+  ellipsis), and a footer with the exact `sed -n '<line>p'` for the full line and `fh-fold show <BLOCK>` for the
+  whole block. Digest hits print `B0005 digest:4` with a `show` hint. `--regex` (an invalid regex is an error),
+  `--case-sensitive`, `--limit N` (default 40, a "limit reached" note when truncated), `--json`.
+- **`fh-fold verify [BLOCK]`** audits the visible stack: per block the digest is non-empty (a short one is a
+  warning), the archive exists and is non-empty, the raw copy `folds/<id>.json` exists (missing for a fold block is
+  a warning — folded before 0.6.0; missing for a merge is a problem), the raw block id matches, merge raw ids and
+  blocks line up, fold raw items pass `verify_items` (`restorable yes/no`), and `state.json` records the block.
+  Orphan `.md` / `.json` files under `folds/` are warnings. Exit code 0 = OK, 1 = problems; `--json` for machines.
+- **Alarms.** `folds/state.json` keeps the last 100 events under `alarms`: `gate` (a command refused),
+  `gate_bypass` (the TTL or the `gate_max_blocks` cap let one command through), `nudge` / `merge_nudge` (a notice
+  was appended), `compact_defer` (a compaction was vetoed). `fh-fold status` prints `alarms: N (kinds) · last …`
+  and a `health:` line when a block has a problem.
+- **Panel history.** `/api/workbench/fold` also returns `history` (last 20 folds and merges, chronological: op,
+  block, at, items, tokens, digest chars, archive, hit / baseline hit / recovered for folds, merged ids for
+  merges), `alarms` (`total`, `by_kind`, `recent`, `last`) and `health` (`ok`, `problems`).
 
 ## Restore and undo (0.6.0)
 

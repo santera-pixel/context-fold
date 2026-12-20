@@ -1,7 +1,7 @@
 {
   "id": "context-fold",
   "name": "Context Fold",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "kind": "CLI",
   "card": false,
   "description": "Cache-preserving context folding for FreeHand sessions: finished turns collapse into digest blocks, every folded word stays in a searchable line-numbered archive (raw copies make folds reversible), and the prompt head is never rewritten.",

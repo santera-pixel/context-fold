@@ -762,6 +762,7 @@ def load_state(session_dir: Path) -> dict[str, Any]:
     data.setdefault("history", [])
     data.setdefault("nudges", 0)
     data.setdefault("last_nudge_tokens", 0)
+    data.setdefault("alarms", [])
     return data
 
 
@@ -1317,6 +1318,7 @@ def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None
         state["gate_streak"] = 0
         state["gate_since"] = None
         state["last_gate_bypass_at"] = utcnow()
+        _alarm(state, "gate_bypass", f"ttl expired after {int(age)}s: one command let through")
         try:
             save_state(session_dir, state)
         except OSError:
@@ -1328,6 +1330,7 @@ def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None
         state["gate_streak"] = 0
         state["gate_since"] = None
         state["last_gate_bypass_at"] = utcnow()
+        _alarm(state, "gate_bypass", f"cap reached after {cap} gate blocks: one command let through")
         try:
             save_state(session_dir, state)
         except OSError:
@@ -1338,6 +1341,7 @@ def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None
     state["gate_blocks"] = int(state.get("gate_blocks") or 0) + 1
     state["gate_streak"] = int(state.get("gate_streak") or 0) + 1
     state["last_gate_at"] = utcnow()
+    _alarm(state, "gate", reason or f"merge due: {', '.join(merge_ids or [])}")
     try:
         save_state(session_dir, state)
     except OSError:
@@ -1386,6 +1390,7 @@ def compaction_decision(session_dir: Path, *, cfg: dict[str, Any] | None = None)
         return None                      # the model did not fold: stop deferring, compaction is the safety net again
     state["compact_vetoes"] = int(state.get("compact_vetoes") or 0) + 1
     state["last_compact_veto_at"] = utcnow()
+    _alarm(state, "compact_defer", reason or f"{fmt_k(an.foldable_tokens)} tokens foldable")
     try:
         save_state(session_dir, state)
     except OSError:
@@ -1416,9 +1421,11 @@ def maybe_nudge(session_dir: Path, *, cfg: dict[str, Any] | None = None, event: 
     if fold_ready:
         text = nudge_text(session_dir, an, cfg, state, reason or "")
         state["last_nudge_tokens"] = an.foldable_tokens
+        _alarm(state, "nudge", reason or "")
     elif merge_ready:
         text = merge_text(session_dir, an, cfg, mids or [], blocked=False)
         state["last_merge_nudge"] = ",".join(mids or [])
+        _alarm(state, "merge_nudge", ",".join(mids or []))
     else:
         return None
     write_transcript(path, list(items) + [{"role": "user", "content": text}])
@@ -1427,6 +1434,285 @@ def maybe_nudge(session_dir: Path, *, cfg: dict[str, Any] | None = None, event: 
     state["last_nudge_event"] = event or None
     save_state(session_dir, state)
     return text
+
+
+
+# ---- recall, verify and alarms (0.8.0) -------------------------------------------------------------------------- #
+
+ALARMS_MAX = 100
+_ARCHIVE_LINE_RE = re.compile("^([0-9]{6,})[|] ?(.*)$")
+_BAR_PLAIN = "════════"
+
+
+def _alarm(state: dict[str, Any], kind: str, detail: str = "") -> None:
+    """Record one fold event (gate block, bypass, nudge, deferred compaction) in state['alarms']."""
+    alarms = list(state.get("alarms") or [])
+    alarms.append({"at": utcnow(), "kind": kind, "detail": str(detail)[:160]})
+    state["alarms"] = alarms[-ALARMS_MAX:]
+
+
+def alarms_summary(state: dict[str, Any], limit: int = 8) -> dict[str, Any]:
+    alarms = list(state.get("alarms") or [])
+    by_kind: dict[str, int] = {}
+    for a in alarms:
+        k = str(a.get("kind") or "?")
+        by_kind[k] = by_kind.get(k, 0) + 1
+    return {"total": len(alarms), "by_kind": by_kind, "recent": alarms[-limit:],
+            "last": alarms[-1] if alarms else None}
+
+
+def _plain_line(raw: str) -> str:
+    m = _ARCHIVE_LINE_RE.match(raw)
+    return m.group(2) if m else raw
+
+
+def _compile_search(pattern: str, regex: bool, ignore_case: bool) -> re.Pattern[str]:
+    flags = re.IGNORECASE if ignore_case else 0
+    if regex:
+        try:
+            return re.compile(pattern, flags)
+        except re.error as exc:
+            raise FoldError(f"invalid regex {pattern!r}: {exc}") from None
+    return re.compile(re.escape(pattern), flags)
+
+
+def find_in_session(session_dir: Path, pattern: str, *, regex: bool = False, ignore_case: bool = True,
+                    limit: int = 40, context: int = 0) -> dict[str, Any]:
+    """Search every archive under folds/ (line numbers + item label) and every block digest in the transcript."""
+    session_dir = Path(session_dir)
+    if not pattern:
+        raise FoldError("find needs a pattern, e.g. `fh-fold find B0017` or `fh-fold find --regex gate_[a-z]+`")
+    rx = _compile_search(pattern, regex, ignore_case)
+    limit = max(1, int(limit or 40))
+    context = max(0, int(context or 0))
+    hits: list[dict[str, Any]] = []
+    archives = 0
+    truncated = False
+    fdir = folds_dir(session_dir)
+    files = sorted(fdir.glob("*.md")) if fdir.is_dir() else []
+    for fp in files:
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        archives += 1
+        item_label = ""
+        for n, raw in enumerate(lines, 1):
+            text = _plain_line(raw)
+            if text.startswith(_BAR_PLAIN + " item "):
+                item_label = text.strip(_BAR_PLAIN + " ")
+            if not rx.search(text):
+                continue
+            if len(hits) >= limit:
+                truncated = True
+                break
+            entry: dict[str, Any] = {"source": "archive", "block": fp.stem, "file": f"{FOLDS_DIRNAME}/{fp.name}",
+                                     "line": n, "text": text}
+            if item_label:
+                entry["item"] = item_label
+            if context:
+                entry["before"] = [{"line": j, "text": _plain_line(lines[j - 1])}
+                                   for j in range(max(1, n - context), n)]
+                entry["after"] = [{"line": j, "text": _plain_line(lines[j - 1])}
+                                  for j in range(n + 1, min(len(lines), n + context) + 1)]
+            hits.append(entry)
+        if truncated:
+            break
+    blocks = 0
+    if not truncated:
+        try:
+            _, items = load_transcript(transcript_path(session_dir))
+        except (OSError, FoldError, ValueError):
+            items = []
+        for it in items:
+            if not is_block(it):
+                continue
+            blocks += 1
+            bid = block_id(it) or "?"
+            for n, line in enumerate(item_text(it).splitlines(), 1):
+                if not rx.search(line):
+                    continue
+                if len(hits) >= limit:
+                    truncated = True
+                    break
+                hits.append({"source": "digest", "block": bid, "file": "transcript.json", "line": n, "text": line})
+            if truncated:
+                break
+    return {"pattern": pattern, "regex": bool(regex), "ignore_case": bool(ignore_case), "hits": hits,
+            "truncated": truncated, "archives": archives, "blocks": blocks, "limit": limit}
+
+
+def _short(text: str, width: int = 240) -> str:
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def find_text(res: dict[str, Any]) -> str:
+    hits = res.get("hits") or []
+    if not hits:
+        return (f"fh-fold find: no match for {res.get('pattern')!r} in {res.get('archives')} archive(s) or "
+                f"{res.get('blocks')} block digest(s)")
+    out = [f"fh-fold find {res.get('pattern')!r}: {len(hits)} hit(s)"
+           + (" (limit reached — narrow the pattern or raise --limit)" if res.get("truncated") else "")
+           + f" · searched {res.get('archives')} archive(s), {res.get('blocks')} block digest(s)"]
+    for h in hits:
+        out.append("")
+        if h["source"] == "archive":
+            out.append(f"{h['file']}:{h['line']:06d}  [{h['block']}]" + (f"  {h['item']}" if h.get("item") else ""))
+        else:
+            out.append(f"{h['block']} digest:{h['line']}  (fh-fold show {h['block']} prints the whole block)")
+        for c in h.get("before") or []:
+            out.append(f"  {c['line']:06d}| {_short(c['text'])}")
+        out.append(f"> {h['line']:06d}| {_short(h['text'])}" if h["source"] == "archive" else f"> {_short(h['text'])}")
+        for c in h.get("after") or []:
+            out.append(f"  {c['line']:06d}| {_short(c['text'])}")
+    out.append("")
+    out.append("full line: sed -n '<line>p' <session>/folds/<BLOCK>.md · whole block: fh-fold show <BLOCK>")
+    return chr(10).join(out)
+
+
+
+def _state_block_ids(state: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for f in state.get("folds") or []:
+        if isinstance(f, dict) and f.get("block"):
+            out[str(f["block"])] = "fold"
+    for m in state.get("merges") or []:
+        if isinstance(m, dict) and m.get("block"):
+            out[str(m["block"])] = "merge"
+    return out
+
+
+def verify_session(session_dir: Path, cfg: dict[str, Any] | None = None, block: str | None = None) -> dict[str, Any]:
+    """Integrity check of the block stack: digest text, archive, raw copy (and whether it restores), state entry,
+    and orphan files under folds/. Problems fail the check; warnings do not."""
+    session_dir = Path(session_dir)
+    cfg = cfg or load_config(session_dir)
+    _, items = load_transcript(transcript_path(session_dir))
+    state = load_state(session_dir)
+    want = block.upper() if block else None
+    in_transcript = [(block_id(it) or "?", it) for it in items if is_block(it)]
+    known = _state_block_ids(state)
+    problems: list[str] = []
+    warnings: list[str] = []
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for bid, it in in_transcript:
+        seen.add(bid)
+        if want and bid != want:
+            continue
+        p: list[str] = []
+        w: list[str] = []
+        content = item_text(it)
+        lines = content.splitlines()
+        digest = chr(10).join(lines[1:]).strip() if lines else ""
+        if not digest:
+            p.append("the block has no digest text")
+        elif len(digest) < int(cfg.get("digest_min_chars") or 0):
+            w.append(f"digest is only {len(digest)} chars")
+        arch = folds_dir(session_dir) / f"{bid}.md"
+        if not arch.is_file():
+            p.append(f"archive {FOLDS_DIRNAME}/{bid}.md is missing")
+        elif arch.stat().st_size == 0:
+            p.append(f"archive {FOLDS_DIRNAME}/{bid}.md is empty")
+        rawp = raw_path(session_dir, bid)
+        kind = known.get(bid)
+        restorable = False
+        raw_kind = None
+        if not rawp.is_file():
+            if bid.startswith("B"):
+                w.append(f"no raw copy {FOLDS_DIRNAME}/{bid}.json (folded before 0.6.0): restore is not possible")
+            else:
+                p.append(f"no raw copy {FOLDS_DIRNAME}/{bid}.json")
+        else:
+            try:
+                data = json.loads(rawp.read_text(encoding="utf-8"))
+                raw_kind = str(data.get("kind") or "")
+                if data.get("block") != bid:
+                    p.append(f"raw copy is for block {data.get('block')}, not {bid}")
+                if raw_kind == "merge":
+                    ids = data.get("ids") or []
+                    parts = data.get("blocks") or []
+                    if not ids or len(ids) != len(parts) or not all(isinstance(x, dict) for x in parts):
+                        p.append("raw copy merge ids/blocks do not line up")
+                    else:
+                        restorable = True
+                else:
+                    parts = data.get("items") or []
+                    if not parts or not isinstance(parts, list):
+                        p.append("raw copy holds no items")
+                    else:
+                        bad = verify_items(list(parts))
+                        if bad:
+                            p.append("raw copy is not a valid conversation: " + "; ".join(bad[:2]))
+                        else:
+                            restorable = True
+            except (OSError, ValueError) as exc:
+                p.append(f"raw copy is unreadable ({exc})")
+        if not kind:
+            w.append("not recorded in folds/state.json")
+        elif bid.startswith("M") and raw_kind not in (None, "merge"):
+            w.append("state says merge but the raw copy is not a merge")
+        rows.append({"id": bid, "ok": not p, "problems": p, "warnings": w, "archive": arch.is_file(),
+                     "raw": rawp.is_file(), "restorable": restorable, "state": kind})
+        problems += [f"{bid}: {x}" for x in p]
+        warnings += [f"{bid}: {x}" for x in w]
+    fdir = folds_dir(session_dir)
+    if fdir.is_dir():
+        for fp in sorted(fdir.iterdir()):
+            if fp.suffix == ".md" and fp.stem not in seen and fp.stem not in known:
+                warnings.append(f"orphan file folds/{fp.name} (not in transcript or state.json)")
+            elif (fp.suffix == ".json" and re.fullmatch("[BM][0-9]+", fp.stem)
+                  and fp.stem not in seen and fp.stem not in known):
+                warnings.append(f"orphan file folds/{fp.name} (not in transcript or state.json)")
+    if want and not rows:
+        problems.append(f"no such block in the transcript: {want}")
+    return {"ok": not problems, "checked": len(rows), "blocks": rows, "problems": problems, "warnings": warnings,
+            "session": session_dir.name}
+
+
+def verify_text(res: dict[str, Any]) -> str:
+    head = "fh-fold verify: OK" if res.get("ok") else "fh-fold verify: PROBLEMS FOUND"
+    out = [f"{head} · {res.get('checked')} block(s) checked · session {res.get('session') or '?'}"]
+    printed: set[str] = set()
+    for row in res.get("blocks") or []:
+        flags = "  PROBLEM" if not row.get("ok") else ("  warnings" if row.get("warnings") else "")
+        out.append(f"  {row['id']}: digest ok · archive {'ok' if row.get('archive') else 'MISSING'} · raw "
+                   f"{'ok' if row.get('raw') else 'missing'} · restorable {'yes' if row.get('restorable') else 'no'}"
+                   f" · state {row.get('state') or 'none'}{flags}")
+        for x in row.get("problems") or []:
+            printed.add(f"{row['id']}: {x}")
+            out.append(f"      problem: {x}")
+        for x in row.get("warnings") or []:
+            printed.add(f"{row['id']}: {x}")
+            out.append(f"      warning: {x}")
+    for x in res.get("problems") or []:
+        if x not in printed:
+            out.append(f"  problem: {x}")
+    for x in res.get("warnings") or []:
+        if x not in printed:
+            out.append(f"  warning: {x}")
+    return chr(10).join(out)
+
+
+def block_health(session_dir: Path) -> dict[str, Any]:
+    """Cheap panel check (file existence only): every current block has a non-empty archive, and every merge
+    has its raw copy. A fold without a raw copy is only a warning in verify (blocks folded before 0.6.0)."""
+    session_dir = Path(session_dir)
+    try:
+        _, items = load_transcript(transcript_path(session_dir))
+    except (OSError, FoldError, ValueError):
+        return {"ok": True, "problems": []}
+    problems: list[str] = []
+    for it in items:
+        if not is_block(it):
+            continue
+        bid = block_id(it) or "?"
+        arch = folds_dir(session_dir) / f"{bid}.md"
+        if not arch.is_file() or arch.stat().st_size == 0:
+            problems.append(f"{bid}: archive missing")
+        if not raw_path(session_dir, bid).is_file() and bid.startswith("M"):
+            problems.append(f"{bid}: merge raw copy missing (cannot restore)")
+    return {"ok": not problems, "problems": problems}
 
 
 # ---- status ------------------------------------------------------------------------------------------------------ #
@@ -1479,6 +1765,7 @@ def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[st
         "budget_tokens": int(cfg.get("budget_tokens") or 0), "fold_due": due,
         "context_used_tokens": usage[0], "context_window_tokens": usage[1],
         "nudge_due": nudge_due(an, cfg, state, due),
+        "alarms": alarms_summary(state), "health": block_health(session_dir),
         "next_block": an.next_id, "can_undo": undo_candidate(session_dir, items),
         "archive_dir": (session_dir / FOLDS_DIRNAME).as_posix(), "state": state,
         "config": cfg,
@@ -1540,6 +1827,15 @@ def status_text(session_dir: Path, cfg: dict[str, Any] | None = None) -> str:
     if ctx.get("window"):
         out.append(f"context window: {fmt_k(ctx.get('used') or 0)} / {fmt_k(ctx.get('window') or 0)} tokens used · "
                    f"{ctx.get('pct_left')}% left")
+    alarms = d.get("alarms") or {}
+    if alarms.get("total"):
+        kinds = ", ".join(f"{v} {k}" for k, v in (alarms.get("by_kind") or {}).items())
+        last_alarm = alarms.get("last") or {}
+        out.append(f"alarms: {alarms.get('total')} ({kinds}) · last {last_alarm.get('at')} "
+                   f"{last_alarm.get('kind')}: {last_alarm.get('detail')}")
+    health = d.get("health") or {}
+    if health.get("problems"):
+        out.append("health: " + "; ".join(health["problems"]) + " · run `fh-fold verify`")
     out.append(f"nudges so far: {d['state'].get('nudges', 0)} · folds: {len(d['state'].get('folds') or [])} · "
                f"merges: {len(d['state'].get('merges') or [])} · gate blocks: {d['state'].get('gate_blocks', 0)}"
                + (f" · gate bypasses: {d['state']['gate_bypass']}" if d["state"].get("gate_bypass") else ""))

@@ -8,6 +8,8 @@
     fh-fold apply --digest-file PATH       same, digest from a file
     fh-fold merge B0001-B0003 <<'...'      tier 2: adjacent blocks into one block that digests them
     fh-fold show B0001                     print a block's digest
+    fh-fold find PATTERN                   search every archive (line numbers) and every block digest
+    fh-fold verify [BLOCK]                 check archives, raw copies, restorability and state entries
     fh-fold restore B0001 [--dry-run]      put a fold block's raw items back in place of the block
     fh-fold undo [--dry-run]               restore the block produced by the most recent fold or merge
     fh-fold selftest                       check the integration with this FreeHand (wrappers, hooks, fh-fold)
@@ -69,6 +71,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("show", help="print a block's digest")
     p.add_argument("block")
 
+    p = sub.add_parser("find", help="search fold archives and block digests")
+    p.add_argument("pattern")
+    p.add_argument("--regex", action="store_true", help="treat the pattern as a regular expression")
+    p.add_argument("--case-sensitive", action="store_true", help="match case (default: ignore case)")
+    p.add_argument("--limit", type=int, default=40, help="stop after N hits (default 40)")
+    p.add_argument("--context", type=int, default=0, help="show N lines around each archive hit")
+    p.add_argument("--json", action="store_true", help="machine-readable result")
+
+    p = sub.add_parser("verify", help="check the block stack: digests, archives, raw copies, restorability, state")
+    p.add_argument("block", nargs="?")
+    p.add_argument("--json", action="store_true")
+
     p = sub.add_parser("restore", help="put a fold block's raw items back in place of the block (undo one fold)")
     p.add_argument("block")
     p.add_argument("--dry-run", action="store_true", help="show what would happen; write nothing")
@@ -114,6 +128,15 @@ def run(args: argparse.Namespace) -> int:
                 return 0
         print(f"fh-fold: no block {args.block} in this transcript")
         return 1
+    if args.cmd == "find":
+        res = fl.find_in_session(session, args.pattern, regex=args.regex,
+                                 ignore_case=not args.case_sensitive, limit=args.limit, context=args.context)
+        print(json.dumps(res, indent=1, ensure_ascii=False) if args.json else fl.find_text(res))
+        return 0
+    if args.cmd == "verify":
+        res = fl.verify_session(session, block=args.block)
+        print(json.dumps(res, indent=1, ensure_ascii=False) if args.json else fl.verify_text(res))
+        return 0 if res.get("ok") else 1
     if args.cmd == "restore":
         print(fl.restore_block(session, args.block, dry_run=args.dry_run).receipt)
         return 0

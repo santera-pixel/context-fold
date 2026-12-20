@@ -139,6 +139,8 @@
       chipText.append("Fold ", el("b", "", String(d.folds)));
       if (left !== null && left !== undefined) chipText.append(" · ", el("b", "", `${Math.round(left)}%`), " ctx left");
     }
+    if (d.health && d.health.ok === false) document.getElementById("cf-chip")?.classList.add("bad");
+    else document.getElementById("cf-chip")?.classList.remove("bad");
     const key = JSON.stringify(d);
     if (key === state.drawn && !state.open) return;
     state.drawn = key;
@@ -182,6 +184,39 @@
     bits.push(ctx);
 
     bits.push(chart(d.series));
+
+    const hist = Array.isArray(d.history) ? d.history.slice(-8).reverse() : [];
+    if (hist.length) {
+      const box = el("div", "cf-hist");
+      box.append(el("div", "cf-sub", "history"));
+      for (const h of hist) {
+        const row = el("div", "cf-hist-row" + (h.op === "merge" ? " merge" : ""));
+        const when = String(h.at || "").slice(11, 16);
+        const what = h.op === "merge" ? `${h.block} = ${(h.ids || []).join(" + ")}` : h.block;
+        const tail = h.op === "merge" ? `${compact(h.tokens)} tok`
+          : `${compact(h.tokens)} tok · hit ${pct(h.hit)}`
+            + (h.recovered === true ? ` · back in ${h.recovered_calls} call${h.recovered_calls === 1 ? "" : "s"}`
+              : h.recovered === false ? " · not recovered" : "");
+        row.append(el("b", "", what), el("span", "", tail), el("i", "", when));
+        row.title = h.archive ? `${h.block} · ${h.archive}` : String(h.block || "");
+        box.append(row);
+      }
+      bits.push(box);
+    }
+
+    const alarm = d.alarms && d.alarms.last;
+    const bad = d.health && d.health.ok === false;
+    if (alarm || bad) {
+      const box = el("div", "cf-alarms" + (bad ? " bad" : ""));
+      if (bad) box.append(el("div", "", `health: ${(d.health.problems || []).length} problem(s) · run fh-fold verify`));
+      if (alarm) {
+        const kinds = Object.entries((d.alarms && d.alarms.by_kind) || {}).map(([k, v]) => `${k} ${v}`).join(" · ");
+        box.append(el("div", "", `alarms ${d.alarms.total}: ${kinds}`));
+        box.append(el("div", "cf-alarm-last", `${String(alarm.at || "").slice(11, 19)} ${alarm.kind}: ${alarm.detail}`));
+      }
+      bits.push(box);
+    }
+
     const foot = el("div", "cf-foot");
     foot.append(el("span", "", "cache hit per call · amber = the fold call"));
     foot.append(el("span", "", `${d.model_calls} calls`));

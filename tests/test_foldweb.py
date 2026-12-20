@@ -281,3 +281,51 @@ class TestPanel(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPanelRecall(Base):
+    def test_history_alarms_and_health(self):
+        rows = steady(7) + [call(7, 104_000, 103_870, turn=4), call(8, 12_000, 4_000, turn=5),
+                            call(9, 12_500, 12_370, turn=6)]
+        state = {"folds": [{"block": "B0001", "at": iso(rows[8]["ts"]), "items": 170, "tokens": 127_400,
+                            "digest_chars": 5461, "archive": "folds/B0001.md"}],
+                 "merges": [{"block": "M0001", "at": iso(T0 + 99), "merged": ["B0007", "B0008"],
+                             "items": 2, "tokens": 3000, "digest_chars": 900, "archive": "folds/M0001.md"}],
+                 "alarms": [{"at": iso(T0 + 50), "kind": "gate", "detail": "over the fold budget (12.0K)"},
+                            {"at": iso(T0 + 60), "kind": "nudge", "detail": "over the fold budget (12.0K)"}]}
+        self.write("x", rows, state=state, meta={"turn": 12, "last_context_tokens": 12_000},
+                   config={"context_window": 256_000},
+                   folded={"enabled": True, "budget_tokens": 12_000, "merge_hint_tokens": 16_000})
+        (self.dir / "folds" / "B0001.md").write_text("archive", encoding="utf-8")
+        (self.dir / "folds" / "B0001.json").write_text("{}", encoding="utf-8")
+        d = fw.panel("s1", directory=self.dir)
+        self.assertTrue(d["ok"])
+        self.assertEqual([h["block"] for h in d["history"]], ["B0001", "M0001"])   # chronological
+        fold = d["history"][0]
+        self.assertEqual(fold["op"], "fold")
+        self.assertEqual(fold["chars"], 5461)
+        self.assertTrue(fold["recovered"])
+        self.assertEqual(fold["baseline_hit"], d["fold_list"][0]["baseline_hit"])
+        merge = d["history"][1]
+        self.assertEqual(merge["op"], "merge")
+        self.assertEqual(merge["ids"], ["B0007", "B0008"])
+        self.assertEqual(merge["chars"], 900)
+        self.assertEqual(d["alarms"]["total"], 2)
+        self.assertEqual(d["alarms"]["by_kind"], {"gate": 1, "nudge": 1})
+        self.assertEqual(d["alarms"]["last"]["kind"], "nudge")
+        self.assertEqual(d["health"], {"ok": True, "problems": []})
+
+    def test_history_is_capped_and_health_reports_missing_archive(self):
+        folds = [{"block": f"B{i:04d}", "at": iso(T0 + i)} for i in range(1, 31)]
+        self.write("x", [], state={"folds": folds}, meta={}, config={}, folded={"enabled": True})
+        d = fw.panel("s1", directory=self.dir)
+        self.assertEqual(len(d["history"]), fw.HISTORY_ROWS)
+        self.assertEqual(d["history"][-1]["block"], "B0030")
+        self.assertEqual(d["alarms"]["total"], 0)
+        self.assertTrue(d["health"]["ok"])
+
+    def test_old_state_without_alarms_still_panels(self):
+        self.write("x", [], state={"folds": []}, meta={}, config={}, folded={"enabled": True})
+        d = fw.panel("s1", directory=self.dir)
+        self.assertEqual(d["alarms"], {"total": 0, "by_kind": {}, "recent": [], "last": None})
+        self.assertEqual(d["history"], [])
