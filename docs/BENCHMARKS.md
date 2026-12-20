@@ -65,8 +65,8 @@ All files live in [`data/`](data/):
 | [`data/cli/verify.txt`](data/cli/verify.txt) | — | real `fh-fold verify` output: 7 blocks OK, fact-coverage warnings listed |
 | [`data/cli/selftest.txt`](data/cli/selftest.txt) | — | real `fh-fold selftest` output: 14 checks ok |
 
-The three CLI transcripts are also rendered as images in the README's
-[Screenshots and benchmarks](../README.md#screenshots-and-benchmarks) section.
+The three CLI transcripts are also rendered as images in the [README](../README.md);
+the panel screenshot and the four charts are embedded there and in `docs/images/`.
 
 ## Caveats
 

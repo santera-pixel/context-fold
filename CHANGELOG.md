@@ -9,6 +9,13 @@ contract or the CLI; 0.x minors were pre-1.0. Dates are the release date (UTC).
 
 Nothing yet.
 
+## [1.0.3] - 2026-12-20
+
+### Changed
+
+- README restructured to be easy to read: screenshots first, a short plain-English description of the add-on, a feature list, the with/without highlights and a minimal install, with links to the details.
+- The technical sections moved out of the README into `docs/TECHNICAL.md`: what it wires into FreeHand, how a fold happens, the fold index, replacing compaction, the Fold panel, install, settings, CLI, autonomy, recall/verify/alarms, facts/cache/savings, restore/undo, measured runs, safety, file map, release/CI, session titles, 1.0.0 criteria and known limits.
+
 ## [1.0.2] - 2026-12-20
 
 ### Added
@@ -38,7 +45,7 @@ Nothing yet.
 
 ## [1.0.0] - 2026-12-20
 
-First stable release. All six [1.0.0 criteria](README.md#100-criteria) hold; the evidence is in
+First stable release. All six [1.0.0 criteria](docs/TECHNICAL.md#100-criteria) hold; the evidence is in
 [docs/VERIFICATION.md](docs/VERIFICATION.md) section 15. The code is the 0.9.1 tree unchanged: 1.0.0 is 0.9.1 plus
 the release records, the tag on the tip of `main`, and the install-from-URL check run against the tag.
 

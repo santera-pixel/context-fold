@@ -311,7 +311,7 @@ Reproduce: `fh-fold selftest` (PASS), `python -m unittest discover -s tests` (88
 
 ## 15. 1.0.0 release (2026-12-20)
 
-All six [1.0.0 criteria](../README.md#100-criteria) held at tag `v1.0.0`. The code is the 0.9.1 tree unchanged.
+All six [1.0.0 criteria](TECHNICAL.md#100-criteria) held at tag `v1.0.0`. The code is the 0.9.1 tree unchanged.
 
 - Nothing lost: `python tools/soak.py` (seed 20261220, 60 cycles) → SOAK OK, 401 of 401 markers back, folds 23, merges 5, restores 10, undos 10, verifies 12; the `--copy-of` real-session soak and the 177-test suite recorded in section 14 are unchanged by the release commit (`Ran 177 tests … OK` on the 1.0.0 tree).
 - Reversible and ids never used twice: `test_soak.py` and `test_restore.py` (sections 12–13) pass on the 1.0.0 tree; the copy soak's byte-for-byte real restore of M0003 is unchanged.
