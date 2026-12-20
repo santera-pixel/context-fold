@@ -1,0 +1,108 @@
+# Context Fold — design notes
+
+## The constraint everything follows from
+
+FreeHand sends the whole transcript on every request: `frame = {model, messages, tools, stream, …}` where `messages`
+is `[system] + transcript items`. The transcript is append-only (`keep + add`), so each request repeats the previous
+one token for token and the provider's prompt cache bills the shared prefix at the cached rate. Measured on the live
+session: 212 of 220 requests were pure appends, and steady-state hit rate was 98–99% once the preset pinned one
+provider.
+
+Any compression scheme that rewrites the head of that message list destroys the shared prefix. That is exactly what
+FreeHand's built-in compaction does today: one summarizer call, then the whole transcript is replaced by the summary,
+and the next request re-reads everything at full price (measured in the live session: 24,000 input tokens, 384 cached,
+1.6%). The summary is also the only copy — the raw turns are gone from the prompt.
+
+Context Fold is the other trade: **compress the tail of the finished context, never the head.**
+
+## Shape
+
+```
+[ system + tools ]  [ B0001 digest ]  [ B0002 digest ]  [ current exchange (raw) ]
+    never touched        never rewritten after creation    everything after the last real request
+```
+
+- **Frozen head**: messages 0..k (system, tools, and every block already in the stack) are kept byte-identical. Any
+  request after a fold is a prefix extension of the fold request, so the cache hits from the first token to the end
+  of the last block.
+- **Fold boundary**: the *last real user request* — not a token count. Everything before it is finished work; it
+  becomes one digest block. Everything from it on is the live exchange and stays raw until the next request
+  arrives. This makes the residue deterministic and small: at the moment a fold is applied it is just the digest
+  plus the request and whatever the turn has done so far.
+- **Blocks are user-role messages** starting with `[fold block B0001]`, carrying a metadata header (what was folded,
+  estimated tokens, timestamp, archive path) and the digest body. They read as a briefing from the user's side and
+  never look like something the model said itself.
+- **Archive**: every folded item rendered as line-numbered plain text, `000123| ` prefix, one bar per item
+  (`════════ item 7 · assistant ════════`), reasoning shown as `[reasoning]`, tool calls as their name and arguments.
+  It is written before the transcript and never modified. `grep -n` / `sed -n` over the ordinary bash tool is the
+  retrieval interface — no new tool is needed.
+- **In-band digesting**: no extra summarizer call. The directive tells the model to write the digest itself and pass
+  it to `fh-fold apply` in its next tool call. The main model is already holding the whole context (cached), so this
+  costs only the digest's output tokens; a separate summarizer call would pay a fresh request and sit on the
+  critical path for seconds. A/B: in-band digest kept 15/15 planted facts; the old summarizer kept 14/15.
+
+## Getting the model to act: directive position
+
+The directive has to be where the model actually reads. Probes against the live endpoint (`docs/VERIFICATION.md`):
+
+| Placement | Result |
+|---|---|
+| user-role notice buried at item 16 of 20 | ignored in 5 of 5 wordings |
+| same notice rewritten as system-role message | ignored |
+| system rule added to the existing system prompt | ignored |
+| **notice as the last message of the conversation** | **followed** |
+| **notice just before the new user request / just after it** | **followed** |
+| **blocked-tool-result refusal (`bash: blocked by hook: …`)** | **followed** |
+
+So there are two delivery channels, both ending up at the edge of the conversation:
+
+1. `post_turn` / `on_session_start` — append the `[fold] REQUIRED NOW …` notice to the end of the transcript; it is
+   the last thing the model sees before its next request.
+2. `pre_bash` — when a fold is due and the model calls bash, refuse the command (non-zero exit, directive on
+   stderr; FreeHand turns that into `bash: blocked by hook: <text>` as the tool result) with the exact
+   `fh-fold apply <<'FOLDDIGEST' … FOLDDIGEST` command to run instead.
+
+Directives must be short: the harness caps a hook's refusal reason at 1,000 characters, so `gate_text` is ~550.
+
+## Two tiers
+
+- **Tier 1 — fold**: finished raw turns → one digest block. Triggered when the foldable raw span exceeds
+  `budget_tokens` (default 12,000 estimated tokens).
+- **Tier 2 — merge**: adjacent blocks → one digest block (`fh-fold merge B0001-B0002` → `M0001`), triggered when the
+  digest stack exceeds `merge_hint_tokens` (default 16,000). Merging is the only operation that rewrites the head,
+  so it is deliberately rare: with 1.2–1.5K-token digests the stack needs ~10 blocks before the first merge.
+  The gate (fold or merge) prefers a fold when both are due; the merge follows on the next bash call.
+
+## Ids and bookkeeping
+
+- Block ids `B0001…` are derived from the ids present in the transcript (`max + 1`), so no separate counter can
+  drift. Merge ids `M0001…` likewise.
+- Per-session state lives in `<session>/folds/state.json`: every fold and merge with its stats, notice and gate
+  counters, the last notice's span size (growth gate), the merge-notice marker, the gate streak (safety valve).
+- Settings: `DEFAULTS` ← `$FOLD_CONFIG` ← add-on `config.json` ← `<session>/folds/config.json`.
+- `fh-fold disable` touches `<session>/folds/DISABLED`; every hook checks it first.
+
+## What was considered and not used
+
+- **billion-context-style digest with a 50K raw zone**: the raw zone never shrinks, so the context floor is 50K; and
+  its summaries come from a separate call on the critical path. Fold's boundary is the exchange, so the floor is one
+  exchange.
+- **Serving-side visibility masking (Portal)**: ~98% hit rate with the full context still in the prompt, but it needs
+  control of the inference server (SGLang). Not reachable through OpenRouter.
+- **FreeHand compaction as the mechanism**: rewrites the head; measured 1.6% cache on the next call and destroys the
+  raw turns. (Compaction stays useful as an overflow fallback when folding cannot run.)
+- **A new retrieval tool for the archive**: the bash tool with `grep`/`sed` is already there; a new tool would add a
+  schema to every request and change the tool block — which is part of the cached prefix.
+
+## Interplay with FreeHand
+
+- **Transcript edits**: the hooks write `<session>/transcript.json` with the same JSON shape the harness uses
+  (`{"items": [...]}`). FreeHand's `load_transcript_if_edited` adopts the edit before its next request (journal:
+  `transcript_edit`, with item counts) and keeps the in-flight turn appended after the edited list. This is the
+  same channel the model itself is told it may use.
+- **Frozen system prompt**: the harness re-reads `prompt.md` and rewrites its `<capabilities>` block on session
+  resume when the capability list changes (`refresh_capabilities`). That breaks the prefix at token 0 for one
+  request (measured: 24,000 in, 384 cached). Context Fold cannot prevent this from the add-on side — a core change
+  that appends capability changes as a tail note instead of rewriting `prompt.md` would remove it.
+- **Tool definitions** are part of the prefix too; the capability line only adds text to the prompt once at session
+  start.

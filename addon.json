@@ -1,0 +1,36 @@
+{
+  "id": "context-fold",
+  "name": "Context Fold",
+  "version": "0.2.0",
+  "kind": "CLI",
+  "card": false,
+  "description": "Cache-preserving context folding for FreeHand sessions: finished turns collapse into digest blocks, every folded word stays in a searchable line-numbered archive, and the prompt head is never rewritten.",
+  "python": "addon.py",
+  "bin": {
+    "fh-fold": [
+      "${python}",
+      "${addon}/fold.py"
+    ]
+  },
+  "hooks": {
+    "pre_bash": [
+      {
+        "command": "\"${python}\" \"${addon}/hook.py\" pre_bash",
+        "timeout_s": 30
+      }
+    ],
+    "post_turn": [
+      {
+        "command": "\"${python}\" \"${addon}/hook.py\" post_turn",
+        "timeout_s": 30
+      }
+    ],
+    "on_session_start": [
+      {
+        "command": "\"${python}\" \"${addon}/hook.py\" on_session_start",
+        "timeout_s": 30
+      }
+    ]
+  },
+  "requires": {}
+}

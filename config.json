@@ -1,0 +1,15 @@
+{
+  "_comment": "Context Fold settings. budget_tokens = foldable raw span (estimated tokens) that triggers a [fold] notice.",
+  "enabled": true,
+  "budget_tokens": 12000,
+  "min_fold_tokens": 400,
+  "remind_growth": 1.2,
+  "chars_per_token": 4.0,
+  "merge_hint_tokens": 16000,
+  "digest_min_chars": 120,
+  "digest_target_words": [
+    300,
+    900
+  ],
+  "gate_max_blocks": 6
+}

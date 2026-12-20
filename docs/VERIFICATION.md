@@ -1,0 +1,185 @@
+# Context Fold — verification
+
+Everything below was measured on the machine that built the add-on, against DeepSeek V4.1 Flash on Fireworks through
+OpenRouter (`@preset/deep-cheap`, `reasoning.effort: max`, provider pinned to Fireworks). The tables are computed
+from the harness trace files (`<home>/trace/<session>/requests.jsonl`).
+
+## 1. Prompt-cache shape probe (direct API calls)
+
+Same model and provider, 31,271-token base conversation, one change per call:
+
+| Shape | input | cached | hit |
+|---|---:|---:|---:|
+| C1 first call | 31,271 | 0 | 0% |
+| C2 append-only | 31,280 | 31,142 | 99.6% |
+| C3 fold shape: same head, last exchange replaced by a digest | 10,835 | 10,634 | 98.1% |
+| C4 compaction shape: transcript replaced by a summary | 114 | 0 | 0% |
+| C5 re-append after the fold | 31,280 | 31,150 | 99.6% |
+
+What this establishes: keeping the head and replacing the tail keeps the cache; rewriting the head does not.
+
+## 2. Digest A/B
+
+A 15-fact synthetic span (including FreeHand's compaction `FORMAT` instructions) was summarized both ways:
+
+| Summarizer | planted facts kept | digest size | notes |
+|---|---:|---:|---|
+| FreeHand compaction prompt (separate call) | 14/15 | 2,532 chars | |
+| in-band digest under the `[fold]` directive | 15/15 | 3,126 chars | 1,406 output tokens incl. reasoning |
+
+Trap found and handled: the first in-band run returned an **empty** digest because a small `max_tokens` was eaten by
+reasoning (`finish_reason: length`). FreeHand sends no `max_tokens` in its frame, so the default applies; `fh-fold`
+still refuses digests shorter than `digest_min_chars` (120) unless `--force`.
+
+## 3. Compliance: where the directive has to be
+
+Replayed trace request bodies against the live endpoint with the directive inserted at different positions:
+
+| Placement | Followed? |
+|---|---|
+| user-role notice buried as item 16 of 20 (5 wordings) | no, 5 of 5 |
+| same notice as a system-role message in place | no |
+| rule appended to the existing system prompt | no |
+| **notice as the last message** | **yes** |
+| **notice just before the new user request** | **yes** |
+| **notice just after the new user request** | **yes** |
+| **notice prepended into the user request** | **yes** |
+| **blocked-tool-result refusal (`bash: blocked by hook: …`)** | **yes** |
+
+This is why the add-on uses `post_turn` / `on_session_start` notices (appended last) *and* the `pre_bash` gate
+(refusal result), and nothing else.
+
+## 4. Session A — ten turns at default settings (`20261220-173941-f226a9`)
+
+Project: a small synthetic repo (source files, notes, 180-row CSV). Ten prompts over bash: survey, read and write
+`ARCHITECTURE.md`, compute ledger stats, write `src/report.py` + unittest, generate `data/big.log` (4,000 lines,
+86,893 bytes), recall facts from memory only, write `RELEASE_NOTES.md`, AST-check constants, append history, write
+`HANDOFF.md`.
+
+- 10 turns, 33 requests, 125 s wall clock total, all exit 0.
+- 2 folds: 14,173 tokens → `B0001` (4,764-char digest), 17,267 tokens → `B0002` (3,758-char digest).
+- Archives: `folds/B0001.md` 755 lines, `folds/B0002.md` 443 lines.
+- Gate refusals: 2 (one per fold); no bypasses; `verify_items` on the final transcript: OK.
+- Context: 5.4K → 18.5K → fold → 6.6K → 17.9K → fold → 7.8K → 10.2K.
+
+| n | turn | keep | add | items | input | cached | hit | out | |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|
+| 1 | 1 | 0 | 2 | 2 | 5,357 | 16 | 0.3% | 295 |  |
+| 2 | 2 | 2 | 3 | 5 | 5,882 | 5,228 | 88.9% | 179 |  |
+| 3 | 3 | 5 | 3 | 8 | 6,388 | 5,752 | 90.0% | 169 |  |
+| 4 | 4 | 8 | 3 | 11 | 6,991 | 6,258 | 89.5% | 203 |  |
+| 5 | 5 | 11 | 3 | 14 | 7,333 | 6,862 | 93.6% | 544 |  |
+| 6 | 6 | 14 | 3 | 17 | 7,983 | 7,204 | 90.2% | 166 |  |
+| 7 | 7 | 17 | 3 | 20 | 12,753 | 7,854 | 61.6% | 919 |  |
+| 8 | 8 | 20 | 3 | 23 | 15,113 | 12,624 | 83.5% | 1,228 |  |
+| 9 | 9 | 23 | 3 | 26 | 16,425 | 14,984 | 91.2% | 533 |  |
+| 10 | 10 | 26 | 3 | 29 | 17,113 | 16,296 | 95.2% | 412 |  |
+| 11 | 11 | 29 | 3 | 32 | 17,615 | 16,984 | 96.4% | 657 |  |
+| 12 | 12 | 32 | 3 | 35 | 18,486 | 17,486 | 94.6% | 2,215 |  |
+| 13 | 13 | 1 | 9 | 10 | 6,620 | 1,696 | 25.6% | 585 | rewrite (fold/merge) |
+| 14 | 14 | 10 | 3 | 13 | 7,599 | 6,490 | 85.4% | 335 |  |
+| 15 | 15 | 13 | 3 | 16 | 8,032 | 7,470 | 93.0% | 735 |  |
+| 16 | 16 | 16 | 3 | 19 | 8,898 | 7,902 | 88.8% | 133 |  |
+| 17 | 17 | 19 | 3 | 22 | 9,124 | 8,768 | 96.1% | 299 |  |
+| 18 | 18 | 22 | 3 | 25 | 9,571 | 8,994 | 94.0% | 129 |  |
+| 19 | 19 | 25 | 3 | 28 | 9,787 | 9,442 | 96.5% | 287 |  |
+| 20 | 20 | 28 | 3 | 31 | 10,153 | 9,658 | 95.1% | 889 |  |
+| 21 | 21 | 31 | 3 | 34 | 11,125 | 10,024 | 90.1% | 264 |  |
+| 22 | 22 | 34 | 3 | 37 | 11,472 | 10,996 | 95.9% | 317 |  |
+| 23 | 23 | 37 | 3 | 40 | 12,880 | 11,342 | 88.1% | 508 |  |
+| 24 | 24 | 40 | 3 | 43 | 13,783 | 12,750 | 92.5% | 1,773 |  |
+| 25 | 25 | 43 | 3 | 46 | 15,837 | 13,654 | 86.2% | 418 |  |
+| 26 | 26 | 46 | 3 | 49 | 16,387 | 15,708 | 95.9% | 699 |  |
+| 27 | 27 | 49 | 3 | 52 | 17,167 | 16,258 | 94.7% | 558 |  |
+| 28 | 28 | 52 | 3 | 55 | 17,939 | 17,038 | 95.0% | 2,291 |  |
+| 29 | 29 | 2 | 9 | 11 | 7,813 | 3,156 | 40.4% | 274 | rewrite (fold/merge) |
+| 30 | 30 | 11 | 3 | 14 | 8,335 | 7,684 | 92.2% | 124 |  |
+| 31 | 31 | 14 | 3 | 17 | 8,537 | 8,206 | 96.1% | 676 |  |
+| 32 | 32 | 17 | 3 | 20 | 9,725 | 8,408 | 86.5% | 267 |  |
+| 33 | 33 | 20 | 3 | 23 | 10,154 | 9,596 | 94.5% | 200 |  |
+| **total** | | | | | **368,377** | **322,788** | **87.6%** | **19,281** | |
+
+Estimated cost with Fireworks prices (uncached $0.075/M, cached $0.0015/M, output $0.30/M): **$0.0097**.
+Output tokens include the two digests and the model's reasoning.
+
+## 5. Session B — low-threshold stress run (`20261220-172859-fe0c57`)
+
+Same idea, deliberately tight budgets (`folds/config.json`: `budget_tokens` 2,500, `merge_hint_tokens` 2,500) to force
+four folds and two tier-2 merges in eight turns:
+
+- folds: `B0001` (15,960 tok → 4,969 chars), `B0002` (10,513 → 4,900), `B0003` (3,310 → 5,565), `B0004` (4,501 → 4,422)
+- merges: `M0001` (B0001+B0002 → 5,243 chars), `M0002` (M0001+B0003 → 6,143 chars)
+- gate refusals: 5; notices: 2 (both folded away later)
+- archives: B0001 774 lines, B0002 341 lines, plus one per merge.
+
+| n | turn | keep | add | items | input | cached | hit | out | |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|
+| 1 | 1 | 0 | 2 | 2 | 5,352 | 18 | 0.3% | 265 |  |
+| 2 | 2 | 2 | 4 | 6 | 5,869 | 5,222 | 89.0% | 226 |  |
+| 3 | 3 | 6 | 4 | 10 | 6,583 | 5,740 | 87.2% | 154 |  |
+| 4 | 4 | 10 | 3 | 13 | 6,873 | 6,454 | 93.9% | 147 |  |
+| 5 | 5 | 13 | 3 | 16 | 7,124 | 6,744 | 94.7% | 331 |  |
+| 6 | 6 | 16 | 6 | 22 | 13,071 | 6,992 | 53.5% | 1,461 |  |
+| 7 | 7 | 22 | 3 | 25 | 14,668 | 12,942 | 88.2% | 523 |  |
+| 8 | 8 | 25 | 3 | 28 | 15,296 | 14,538 | 95.0% | 1,374 |  |
+| 9 | 9 | 28 | 3 | 31 | 17,372 | 15,166 | 87.3% | 388 |  |
+| 10 | 10 | 31 | 3 | 34 | 17,838 | 17,680 | 99.1% | 991 |  |
+| 11 | 11 | 34 | 3 | 37 | 19,043 | 17,708 | 93.0% | 2,733 |  |
+| 12 | 12 | 1 | 9 | 10 | 7,474 | 1,696 | 22.7% | 576 | rewrite (fold/merge) |
+| 13 | 13 | 10 | 3 | 13 | 9,599 | 6,016 | 62.7% | 558 |  |
+| 14 | 14 | 13 | 3 | 16 | 10,949 | 9,470 | 86.5% | 513 |  |
+| 15 | 15 | 16 | 3 | 19 | 11,568 | 10,820 | 93.5% | 525 |  |
+| 16 | 16 | 19 | 3 | 22 | 12,179 | 11,438 | 93.9% | 229 |  |
+| 17 | 17 | 22 | 3 | 25 | 12,622 | 12,050 | 95.5% | 1,849 |  |
+| 18 | 18 | 2 | 9 | 11 | 7,329 | 3,166 | 43.2% | 150 | rewrite (fold/merge) |
+| 19 | 19 | 11 | 3 | 14 | 7,602 | 7,200 | 94.7% | 222 |  |
+| 20 | 20 | 14 | 3 | 17 | 7,919 | 7,472 | 94.4% | 683 |  |
+| 21 | 21 | 17 | 3 | 20 | 8,816 | 7,790 | 88.4% | 1,810 |  |
+| 22 | 22 | 3 | 9 | 12 | 9,500 | 4,664 | 49.1% | 223 | rewrite (fold/merge) |
+| 23 | 23 | 12 | 3 | 15 | 9,916 | 9,370 | 94.5% | 246 |  |
+| 24 | 24 | 15 | 4 | 19 | 10,398 | 9,786 | 94.1% | 1,880 |  |
+| 25 | 25 | 1 | 21 | 22 | 11,071 | 0 | 0.0% | 147 |  |
+| 26 | 26 | 22 | 3 | 25 | 11,432 | 10,942 | 95.7% | 1,446 |  |
+| 27 | 27 | 3 | 13 | 16 | 10,658 | 4,942 | 46.4% | 170 | rewrite (fold/merge) |
+| 28 | 28 | 16 | 3 | 19 | 11,051 | 10,528 | 95.3% | 1,926 |  |
+| 29 | 29 | 1 | 21 | 22 | 11,771 | 1,700 | 14.4% | 136 |  |
+| 30 | 30 | 22 | 3 | 25 | 11,989 | 11,642 | 97.1% | 42 |  |
+| **total** | | | | | **322,932** | **249,896** | **77.4%** | **21,924** | |
+
+Reading the rows: after a fold `keep` drops to 1 (system only) or 2–3 (system + older blocks) and the hit rate dips;
+the next calls re-pin. After a merge the hit rate drops to 0–14% for exactly one request (the stack was rewritten
+at the head), then 95%+ again.
+
+## 6. Data integrity checks
+
+- After every fold/merge in both sessions, `verify_items` accepts the result: no tool call is separated from its
+  result, every non-tool message has content.
+- Fact retention in the digests: the serious-run `B0002` digest names the project code, ledger totals, all 7
+  constants, the `src/report.py` signature, `data/big.log`'s size and sha256, the documents written and the open
+  question. Its archive (`grep -n`) still returns the raw lines.
+- Recall-only turns answered from the blocks alone (no file reads) were correct in both sessions.
+- The FreeHand journal shows the harness adopting each edit: `transcript_edit` entries with the item counts it read
+  and the items of the current turn it kept.
+
+## 7. Reproduce
+
+```bash
+# the offline suite (34 tests, no network):
+python -m unittest discover -s tests
+
+# fold status for a session:
+fh-fold --session <session-dir> status
+
+# the per-request table for a session:
+python -c "
+import json, pathlib
+t = pathlib.Path.home() / '.freehand' / 'trace' / '<session-id>'
+recs = [json.loads(l) for l in (t / 'requests.jsonl').read_text(encoding='utf-8').splitlines() if l.strip()]
+resps = {r['n']: r for r in recs if r.get('kind') == 'response'}
+for r in recs:
+    if r.get('kind') == 'request':
+        u = (resps.get(r['n']) or {}).get('usage') or {}
+        cd = (u.get('input_tokens_details') or {}).get('cached_tokens') or 0
+        print(r['n'], r['keep'], r['items'], u.get('input_tokens'), cd)
+"
+```

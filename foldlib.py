@@ -1,0 +1,867 @@
+"""Context Fold core: cache-preserving context folding for FreeHand sessions (Python standard library only).
+
+A FreeHand transcript is an append-only list of chat items. A fold takes every raw item before the last user
+request (the "foldable span"), writes those items to a line-numbered archive under <session>/folds/B0001.md and
+replaces them in the transcript with one user-role digest block. The system prompt and the blocks already in the
+stack are never rewritten, so the provider's prompt cache still matches the whole kept prefix; only the new digest
+block plus the current exchange (the "residue") are read at full price.
+
+Used by fold.py (the fh-fold command), hook.py (the post_turn / on_session_start notice) and addon.py.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+BLOCK_PREFIX = "[fold block "
+NUDGE_PREFIX = "[fold]"
+NOTE_PREFIX = "[harness]"
+FOLDS_DIRNAME = "folds"
+STATE_NAME = "state.json"
+DISABLED_MARKER = "DISABLED"
+BLOCK_RE = re.compile(r"^\[fold block ((?:B|M)\d+)\]")
+
+DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "budget_tokens": 12000,
+    "min_fold_tokens": 400,
+    "remind_growth": 1.2,
+    "chars_per_token": 4.0,
+    "merge_hint_tokens": 16000,
+    "digest_min_chars": 120,
+    "digest_target_words": [300, 900],
+    "gate_max_blocks": 6,
+}
+
+
+class FoldError(Exception):
+    """A refusal with a message meant for the model (printed as-is, non-zero exit)."""
+
+
+# ---- locations and configuration -------------------------------------------------------------------------------- #
+
+def freehand_home() -> Path:
+    return Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+
+
+def addon_root() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def resolve_session(explicit: str | os.PathLike[str] | None = None) -> Path:
+    """The session directory: --session DIR, else $FREEHAND_SESSION (set by FreeHand for every bash command)."""
+    if explicit:
+        p = Path(explicit).expanduser()
+    else:
+        env = os.environ.get("FREEHAND_SESSION") or ""
+        if not env:
+            raise FoldError("no session: set FREEHAND_SESSION or pass --session DIR")
+        p = Path(env)
+    if not p.is_dir():
+        raise FoldError(f"session directory not found: {p}")
+    return p
+
+
+def _config_paths(session_dir: Path | None) -> list[Path]:
+    out: list[Path] = []
+    env = os.environ.get("FOLD_CONFIG")
+    if env:
+        out.append(Path(env))
+    out.append(addon_root() / "config.json")
+    if session_dir is not None:
+        out.append(Path(session_dir) / FOLDS_DIRNAME / "config.json")
+    return out
+
+
+def load_config(session_dir: Path | None = None) -> dict[str, Any]:
+    """Defaults <- add-on config.json <- session folds/config.json (and $FOLD_CONFIG first of all)."""
+    cfg = dict(DEFAULTS)
+    for path in _config_paths(session_dir):
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            cfg.update({k: v for k, v in data.items() if not str(k).startswith("_")})
+    return cfg
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fmt_k(n: float) -> str:
+    return f"{n / 1000:.1f}K" if n >= 1000 else f"{int(round(n))}"
+
+
+# ---- item classification ---------------------------------------------------------------------------------------- #
+
+def item_text(item: dict[str, Any]) -> str:
+    content = item.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p in content:
+            if isinstance(p, dict):
+                parts.append(str(p.get("text") or p.get("content") or ""))
+            else:
+                parts.append(str(p))
+        return "\n".join(parts)
+    return ""
+
+
+def is_block(item: Any) -> bool:
+    return isinstance(item, dict) and item.get("role") == "user" and item_text(item).startswith(BLOCK_PREFIX)
+
+
+def block_id(item: dict[str, Any]) -> str:
+    m = BLOCK_RE.match(item_text(item))
+    return m.group(1) if m else ""
+
+
+def is_nudge(item: Any) -> bool:
+    return isinstance(item, dict) and item.get("role") == "user" and item_text(item).startswith(NUDGE_PREFIX)
+
+
+def is_note(item: Any) -> bool:
+    return isinstance(item, dict) and item.get("role") == "user" and item_text(item).startswith(NOTE_PREFIX)
+
+
+def is_request(item: Any) -> bool:
+    """A real user request: a user-role item that is not a fold block, a fold notice or a harness note."""
+    return (isinstance(item, dict) and item.get("role") == "user"
+            and not is_block(item) and not is_nudge(item) and not is_note(item))
+
+
+def item_chars(item: dict[str, Any]) -> int:
+    """How much of the context an item occupies, counted the way the request serializer would send it."""
+    return len(json.dumps(item, ensure_ascii=False))
+
+
+def est_tokens(chars: float, cfg: dict[str, Any] | None = None) -> int:
+    per = float((cfg or DEFAULTS).get("chars_per_token") or 4.0)
+    return int(round(chars / per))
+
+
+# ---- the fold plan ----------------------------------------------------------------------------------------------- #
+
+@dataclass
+class Analysis:
+    """What a transcript looks like to Context Fold right now."""
+    n: int
+    cut: int | None                     # index of the last user request; items[cut:] is the raw exchange kept as is
+    foldable: list[int] = field(default_factory=list)   # raw items before cut: what a fold would digest
+    blocks: list[tuple[int, str]] = field(default_factory=list)   # (index, id) of fold blocks in the transcript
+    foldable_chars: int = 0
+    foldable_tokens: int = 0
+    kept_chars: int = 0                 # items[cut:]: the current exchange, never folded
+    kept_tokens: int = 0
+    stack_chars: int = 0                # the digest blocks that survive the fold
+    stack_tokens: int = 0
+    total_chars: int = 0
+    total_tokens: int = 0
+    next_num: int = 1
+
+    @property
+    def next_id(self) -> str:
+        return f"B{self.next_num:04d}"
+
+    @property
+    def span(self) -> tuple[int, int] | None:
+        return (self.foldable[0], self.foldable[-1]) if self.foldable else None
+
+
+def analyze(items: Sequence[dict[str, Any]], cfg: dict[str, Any] | None = None) -> Analysis:
+    cfg = cfg or DEFAULTS
+    n = len(items)
+    cut: int | None = None
+    for i in range(n - 1, -1, -1):
+        if is_request(items[i]):
+            cut = i
+            break
+    blocks = [(i, block_id(it)) for i, it in enumerate(items) if is_block(it)]
+    if cut is None:
+        foldable: list[int] = []
+    else:
+        foldable = [i for i in range(cut) if not is_block(items[i])]
+    kept = list(items[cut:]) if cut is not None else list(items)
+    kept_blocks = [items[i] for i, _ in blocks if cut is not None and i < cut]
+    nums = [int(b[1:]) for _, b in blocks if b and b[0] == "B" and b[1:].isdigit()]
+    return Analysis(
+        n=n, cut=cut, foldable=foldable, blocks=blocks,
+        foldable_chars=sum(item_chars(items[i]) for i in foldable),
+        foldable_tokens=est_tokens(sum(item_chars(items[i]) for i in foldable), cfg),
+        kept_chars=sum(item_chars(it) for it in kept),
+        kept_tokens=est_tokens(sum(item_chars(it) for it in kept), cfg),
+        stack_chars=sum(item_chars(it) for it in kept_blocks),
+        stack_tokens=est_tokens(sum(item_chars(it) for it in kept_blocks), cfg),
+        total_chars=sum(item_chars(it) for it in items),
+        total_tokens=est_tokens(sum(item_chars(it) for it in items), cfg),
+        next_num=(max(nums) + 1) if nums else 1,
+    )
+
+
+def verify_split(items: Sequence[dict[str, Any]], cut: int) -> list[str]:
+    """Errors that would make a fold at *cut* produce an invalid conversation."""
+    errs: list[str] = []
+    if cut < 0 or cut >= len(items):
+        return [f"cut {cut} is outside the transcript ({len(items)} items)"]
+    if not is_request(items[cut]):
+        errs.append(f"item {cut} is not a user request (role={items[cut].get('role')!r}); a fold must start the raw tail at a user message")
+    pending: set[str] = set()
+    for i in range(cut):
+        it = items[i]
+        role = it.get("role")
+        if role == "assistant":
+            for tc in it.get("tool_calls") or []:
+                pending.add(str(tc.get("id") or ""))
+        elif role == "tool":
+            pending.discard(str(it.get("tool_call_id") or ""))
+    if pending:
+        errs.append(f"cut {cut} splits {len(pending)} tool call(s) from their results: {sorted(pending)[:4]}")
+    return errs
+
+
+def verify_items(items: Sequence[dict[str, Any]]) -> list[str]:
+    """Structural sanity of a whole transcript: every tool result answers an earlier call, every call has a result."""
+    errs: list[str] = []
+    pending: dict[str, int] = {}
+    for i, it in enumerate(items):
+        role = it.get("role") if isinstance(it, dict) else None
+        if role == "assistant":
+            for tc in it.get("tool_calls") or []:
+                pending[str(tc.get("id") or "")] = i
+        elif role == "tool":
+            cid = str(it.get("tool_call_id") or "")
+            if cid in pending:
+                del pending[cid]
+            else:
+                errs.append(f"item {i}: tool result {cid or '(no id)'} has no earlier tool call")
+        elif role == "user" and pending:
+            errs.append(f"item {i}: user message while {len(pending)} tool call(s) from item {min(pending.values())} have no result")
+            pending.clear()
+    if pending:
+        errs.append(f"{len(pending)} tool call(s) without a result (from item {min(pending.values())})")
+    return errs
+
+
+# ---- transcript file io ------------------------------------------------------------------------------------------ #
+
+def transcript_path(session_dir: Path) -> Path:
+    return Path(session_dir) / "transcript.json"
+
+
+def load_transcript(path: Path) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """The transcript as a list of items. A missing file is an empty transcript, not an error."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, []
+    data = json.loads(raw)
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise FoldError(f"{path} does not hold a transcript (expected {{\"items\": [{{...}}, ...]}})")
+    return (data if isinstance(data, dict) else None), items
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def write_transcript(path: Path, items: Sequence[dict[str, Any]]) -> None:
+    # Same shape FreeHand writes (indent=1, ensure_ascii=False): readable, diffable, adopted by sha comparison.
+    atomic_write_text(path, json.dumps({"items": list(items)}, indent=1, ensure_ascii=False) + "\n")
+
+
+# ---- archive rendering ------------------------------------------------------------------------------------------- #
+
+_BAR = "════════"
+
+
+def _tool_names(items: Sequence[dict[str, Any]]) -> dict[str, str]:
+    names: dict[str, str] = {}
+    for it in items:
+        for tc in (it.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            if tc.get("id"):
+                names[str(tc["id"])] = str(fn.get("name") or "")
+    return names
+
+
+def render_archive(items: Sequence[dict[str, Any]], indices: Iterable[int], *, block: str, session: str,
+                   at: str, tokens: int) -> str:
+    """Line-numbered plain text of every folded item, so grep -n and sed -n can bring any of it back."""
+    idx = list(indices)
+    names = _tool_names(items)
+    lines: list[str] = [
+        f"# Context Fold archive {block} · session {session} · {at}",
+        f"# {len(idx)} folded transcript items ({idx[0] if idx else 0}–{idx[-1] if idx else 0}) · ~{tokens} est. tokens",
+        "# line-numbered plain text: grep -n \"pattern\" <this file>  ·  sed -n '120,180p' <this file>",
+        "",
+    ]
+    for i in idx:
+        it = items[i]
+        role = str(it.get("role") or "?")
+        label = role
+        if role == "tool":
+            cid = str(it.get("tool_call_id") or "")
+            label = f"tool result · {names.get(cid) or 'tool'} · {cid}"
+        lines.append(f"{_BAR} item {i} · {label} {_BAR}")
+        txt = item_text(it)
+        if txt:
+            lines.extend(txt.splitlines() or [""])
+        reason = it.get("reasoning_content")
+        if isinstance(reason, str) and reason.strip():
+            lines.append("[reasoning]")
+            lines.extend(reason.splitlines())
+        for tc in (it.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            lines.append(f"[tool call {tc.get('id') or ''} · {fn.get('name') or '?'}]")
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            if isinstance(args, (dict, list)):
+                lines.extend(json.dumps(args, ensure_ascii=False, indent=1).splitlines())
+            elif args is not None:
+                lines.extend(str(args).splitlines())
+        lines.append("")
+    return "".join(f"{n:06d}| {line}\n" for n, line in enumerate(lines, 1))
+
+
+def block_header(bid: str, an: Analysis, at: str, archive: str) -> str:
+    span = an.span or (0, 0)
+    return (f"[fold block {bid}] folded {len(an.foldable)} items · transcript items {span[0]}–{span[1]} (numbering "
+            f"before this fold) · ~{fmt_k(an.foldable_tokens)} tokens est. · {at} · archive: {archive}")
+
+
+def make_block(bid: str, header: str, digest: str) -> dict[str, Any]:
+    return {"role": "user", "content": header + "\n\n" + digest.strip()}
+
+
+# ---- fold -------------------------------------------------------------------------------------------------------- #
+
+@dataclass
+class FoldResult:
+    block_id: str
+    items: list[dict[str, Any]]
+    archive_path: str | None
+    receipt: str
+    stats: dict[str, Any]
+
+
+def check_digest(digest: str, cfg: dict[str, Any], an: Analysis | None, force: bool = False) -> str:
+    digest = (digest or "").strip()
+    if not digest:
+        raise FoldError("empty digest: nothing was folded. Write the digest inside the heredoc or pass --digest-file PATH.")
+    need = int(cfg.get("digest_min_chars") or 0)
+    if not force and len(digest) < need:
+        span = f" a {fmt_k(an.foldable_tokens)}-token span" if an and an.foldable_tokens else " the folded span"
+        raise FoldError(f"the digest is only {len(digest)} chars — too short to stand in for{span}. "
+                        f"Write a real digest (at least {need} chars; paths, ids, numbers, decisions, open threads), "
+                        "or pass --force if this is deliberate.")
+    return digest
+
+
+def count_classes(items: Sequence[dict[str, Any]], indices: Iterable[int]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for i in indices:
+        it = items[i]
+        role = str(it.get("role") or "?")
+        if role == "user":
+            role = "note" if is_note(it) else "request" if is_request(it) else "user"
+        out[role] = out.get(role, 0) + 1
+    return out
+
+
+def apply_fold(session_dir: Path, *, digest: str, cfg: dict[str, Any] | None = None, dry_run: bool = False,
+               force: bool = False, at: str | None = None) -> FoldResult:
+    """Fold the foldable span into one digest block. With dry_run nothing is written."""
+    session_dir = Path(session_dir)
+    cfg = cfg or load_config(session_dir)
+    path = transcript_path(session_dir)
+    _, items = load_transcript(path)
+    an = analyze(items, cfg)
+    if an.cut is None:
+        raise FoldError("nothing to fold: the transcript has no user request yet (no boundary to fold at)")
+    if not an.foldable:
+        raise FoldError("nothing to fold: everything before the current request is already a fold block "
+                        "(the raw span before your request is empty)")
+    if an.foldable_tokens < int(cfg.get("min_fold_tokens") or 0) and not force:
+        raise FoldError(f"nothing worth folding: the foldable span is only ~{an.foldable_tokens} tokens "
+                        f"(min_fold_tokens={cfg.get('min_fold_tokens')}); fold later, or pass --force")
+    errs = verify_split(items, an.cut)
+    if errs:
+        raise FoldError("refusing to fold: " + "; ".join(errs))
+    digest = check_digest(digest, cfg, an, force)
+    at = at or utcnow()
+    bid = an.next_id
+    archive_rel = f"{FOLDS_DIRNAME}/{bid}.md"
+    archive_abs = session_dir / archive_rel
+    header = block_header(bid, an, at, archive_abs.as_posix())
+    block = make_block(bid, header, digest)
+    kept_blocks = [items[i] for i, _ in an.blocks if i < an.cut]
+    new_items = kept_blocks + [block] + items[an.cut:]
+    bad = verify_items(new_items)
+    if bad:
+        raise FoldError("refusing to fold: the result would not be a valid conversation: " + "; ".join(bad[:3]))
+    archive = render_archive(items, an.foldable, block=bid, session=session_dir.name, at=at,
+                             tokens=an.foldable_tokens)
+    stats = {"block": bid, "at": at, "items": len(an.foldable), "first": an.foldable[0], "last": an.foldable[-1],
+             "chars": an.foldable_chars, "tokens": an.foldable_tokens, "digest_chars": len(digest),
+             "archive": archive_rel, "items_before": len(items), "items_after": len(new_items),
+             "classes": count_classes(items, an.foldable)}
+    if not dry_run:
+        atomic_write_text(archive_abs, archive)
+        write_transcript(path, new_items)
+        state = load_state(session_dir)
+        state["folds"] = list(state.get("folds") or []) + [stats]
+        state["gate_streak"] = 0
+        state["last_nudge_tokens"] = 0
+        save_state(session_dir, state)
+    receipt = fold_receipt(stats, an, dry_run=dry_run, archive_abs=archive_abs.as_posix(), cfg=cfg,
+                           stack_after=[item_chars(it) for it in new_items[:len(kept_blocks) + 1]])
+    return FoldResult(block_id=bid, items=new_items, archive_path=archive_abs.as_posix(), receipt=receipt, stats=stats)
+
+
+def fold_receipt(stats: dict[str, Any], an: Analysis, *, dry_run: bool, archive_abs: str,
+                 cfg: dict[str, Any] | None = None, stack_after: list[int] | None = None) -> str:
+    classes = ", ".join(f"{v} {k}" for k, v in stats["classes"].items())
+    head = "DRY RUN — nothing written. " if dry_run else ""
+    n_blocks = len([1 for _, b in an.blocks if b]) + (0 if dry_run else 1)
+    text = (
+        f"{head}folded {stats['items']} items ({classes}) into block {stats['block']}: "
+        f"~{fmt_k(stats['tokens'])} tokens of raw context replaced by a {stats['digest_chars']}-char digest. "
+        f"Transcript {stats['items_before']} -> {stats['items_after']} items; kept raw: the current exchange "
+        f"(items {an.cut}–{an.n - 1} before the fold). Blocks in the stack now: {n_blocks}.\n"
+        f"archive: {archive_abs}"
+    )
+    if stack_after is not None and cfg and not dry_run:
+        stack_tokens = est_tokens(sum(stack_after), cfg)
+        merge_at = int(cfg.get("merge_hint_tokens") or 0)
+        ids = [b for _, b in an.blocks if b] + [stats["block"]]
+        if merge_at and stack_tokens >= merge_at and len(ids) >= 3:
+            text += (
+                f"\nThe block stack is now ~{fmt_k(stack_tokens)} tokens across {len(ids)} blocks. Merge the older "
+                f"ones in one more bash call (a digest of those digests, same format):\n"
+                f"fh-fold merge {ids[0]}-{ids[-2]} <<'FOLDMERGE'\n<digest of blocks {ids[0]}–{ids[-2]}>\nFOLDMERGE"
+            )
+    return text
+
+
+# ---- state and the per-session switch ---------------------------------------------------------------------------- #
+
+def folds_dir(session_dir: Path) -> Path:
+    return Path(session_dir) / FOLDS_DIRNAME
+
+
+def state_path(session_dir: Path) -> Path:
+    return folds_dir(session_dir) / STATE_NAME
+
+
+def load_state(session_dir: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(state_path(session_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("version", 1)
+    data.setdefault("folds", [])
+    data.setdefault("merges", [])
+    data.setdefault("nudges", 0)
+    data.setdefault("last_nudge_tokens", 0)
+    return data
+
+
+def save_state(session_dir: Path, state: dict[str, Any]) -> None:
+    atomic_write_text(state_path(session_dir), json.dumps(state, indent=1, ensure_ascii=False) + "\n")
+
+
+def disabled(session_dir: Path) -> bool:
+    """A per-session opt-out: <session>/folds/DISABLED exists (written by `fh-fold disable`)."""
+    return (folds_dir(session_dir) / DISABLED_MARKER).exists()
+
+
+def set_disabled(session_dir: Path, flag: bool, why: str = "") -> None:
+    marker = folds_dir(session_dir) / DISABLED_MARKER
+    if flag:
+        atomic_write_text(marker, (why or "context-fold disabled for this session") + "\n")
+    else:
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+
+
+# ---- tier 2: merging the block stack ----------------------------------------------------------------------------- #
+
+def parse_block_spec(tokens: Sequence[str]) -> list[str]:
+    """['B0001', 'B0002'] or ['B0001-B0003'] or ['B0001..B0003'] -> block ids in order."""
+    out: list[str] = []
+    for t in tokens:
+        for piece in str(t).replace(",", " ").split():
+            m = re.fullmatch(r"([BMbm])(\d+)(?:-|\.\.|:)([BMbm])(\d+)", piece)
+            if m:
+                a, lo, b, hi = m.group(1).upper(), int(m.group(2)), m.group(3).upper(), int(m.group(4))
+                if a != b or hi < lo:
+                    raise FoldError(f"bad block range: {piece}")
+                out.extend(f"{a}{n:04d}" for n in range(lo, hi + 1))
+            else:
+                out.append(piece.upper())
+    seen: set[str] = set()
+    res: list[str] = []
+    for x in out:
+        if not re.fullmatch(r"[BM]\d{4}", x):
+            raise FoldError(f"not a block id: {x!r} (expected e.g. B0001)")
+        if x not in seen:
+            seen.add(x)
+            res.append(x)
+    return res
+
+
+def merge_blocks(session_dir: Path, ids: Sequence[str], *, digest: str, cfg: dict[str, Any] | None = None,
+                 dry_run: bool = False, force: bool = False, at: str | None = None) -> FoldResult:
+    """Tier 2: replace adjacent fold blocks with one block that digests them. Their full text goes to an archive."""
+    session_dir = Path(session_dir)
+    cfg = cfg or load_config(session_dir)
+    path = transcript_path(session_dir)
+    _, items = load_transcript(path)
+    ids = list(ids)
+    if len(ids) < 2:
+        raise FoldError("merge needs at least two blocks, e.g. `fh-fold merge B0001-B0003`")
+    positions = {block_id(it): i for i, it in enumerate(items) if is_block(it)}
+    missing = [b for b in ids if b not in positions]
+    if missing:
+        raise FoldError(f"no such block in the transcript: {', '.join(missing)} (blocks: {', '.join(positions) or 'none'})")
+    pos = sorted(positions[b] for b in ids)
+    if pos != list(range(pos[0], pos[0] + len(pos))):
+        raise FoldError("only adjacent blocks can be merged (a fold block must sit directly under the next): "
+                        f"ids {', '.join(ids)} are at items {pos}")
+    merged_items = [items[i] for i in pos]
+    chars = sum(item_chars(it) for it in merged_items)
+    tokens = est_tokens(chars, cfg)
+    digest = check_digest(digest, cfg, None, force)
+    at = at or utcnow()
+    m_nums = [int(b[1:]) for b in positions if b.startswith("M")]
+    mid = f"M{(max(m_nums) + 1) if m_nums else 1:04d}"
+    archive_rel = f"{FOLDS_DIRNAME}/{mid}.md"
+    archive_abs = session_dir / archive_rel
+    lines = [f"# Context Fold merge archive {mid} · session {session_dir.name} · {at}",
+             f"# full text of the {len(merged_items)} merged blocks ({', '.join(ids)})", ""]
+    for b, it in zip(ids, merged_items):
+        lines.append(f"{_BAR} block {b} {_BAR}")
+        lines.extend(item_text(it).splitlines())
+        lines.append("")
+    archive = "".join(f"{n:06d}| {line}\n" for n, line in enumerate(lines, 1))
+    header = (f"[fold block {mid}] merged {len(ids)} blocks ({', '.join(ids)}) · ~{fmt_k(tokens)} tokens est. · {at} · "
+              f"archive: {archive_abs.as_posix()}")
+    block = make_block(mid, header, digest)
+    new_items = items[:pos[0]] + [block] + items[pos[-1] + 1:]
+    bad = verify_items(new_items)
+    if bad:
+        raise FoldError("refusing to merge: the result would not be a valid conversation: " + "; ".join(bad[:3]))
+    stats = {"block": mid, "at": at, "merged": ids, "items": len(ids), "chars": chars, "tokens": tokens,
+             "digest_chars": len(digest), "archive": archive_rel, "items_before": len(items),
+             "items_after": len(new_items)}
+    if not dry_run:
+        atomic_write_text(archive_abs, archive)
+        write_transcript(path, new_items)
+        state = load_state(session_dir)
+        state["merges"] = list(state.get("merges") or []) + [stats]
+        state["gate_streak"] = 0
+        save_state(session_dir, state)
+    receipt = (f"{'DRY RUN — nothing written. ' if dry_run else ''}merged blocks {', '.join(ids)} into {mid}: "
+               f"~{fmt_k(tokens)} tokens of digests replaced by a {len(digest)}-char digest. "
+               f"Transcript {len(items)} -> {len(new_items)} items. Note: the stack was rewritten, so the prefix "
+               f"cache re-reads from the merge onward once.\narchive: {archive_abs.as_posix()}")
+    return FoldResult(block_id=mid, items=new_items, archive_path=archive_abs.as_posix(), receipt=receipt, stats=stats)
+
+
+# ---- the nudge and the gate ------------------------------------------------------------------------------------ #
+
+def nudge_due(an: Analysis, cfg: dict[str, Any], state: dict[str, Any]) -> bool:
+    """True when a [fold] notice should be appended now: a fold is due and the span grew since the last notice,
+    or the block stack is over its merge budget and that merge has not been announced yet."""
+    if not cfg.get("enabled", True):
+        return False
+    if an.cut is not None and an.foldable:
+        toks = an.foldable_tokens
+        if toks >= int(cfg.get("budget_tokens") or 0):
+            last = int(state.get("last_nudge_tokens") or 0)
+            if not last or toks >= last * float(cfg.get("remind_growth") or 1.2):
+                return True
+    mids = merge_due(an, cfg)
+    return bool(mids) and state.get("last_merge_nudge") != ",".join(mids)
+
+
+def _span_spec(first: int, last: int) -> str:
+    return (f"a 300–900 word digest of transcript items {first}–{last}: goals & requests, decisions, work done with "
+            f"exact paths/ids/numbers, open threads")
+
+
+def _merge_hint(an: Analysis, cfg: dict[str, Any], bid: str, extra_tokens: int = 2500) -> str:
+    merge_at = int(cfg.get("merge_hint_tokens") or 0)
+    if not merge_at or not an.blocks or (an.stack_tokens + extra_tokens) < merge_at:
+        return ""
+    ids = [b for _, b in an.blocks if b] + [bid]
+    if len(ids) < 3:
+        return ""
+    return (f"\nThe block stack is ~{fmt_k(an.stack_tokens)} tokens across {len(ids) - 1} blocks: after the fold receipt, "
+            f"merge the older blocks in the same reply with a second bash call: fh-fold merge {ids[0]}-{ids[-2]} "
+            f"<<'FOLDMERGE' ... FOLDMERGE (a digest of those digests, same format).")
+
+
+def nudge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any]) -> str:
+    """The end-of-turn notice: appended to the transcript when a turn ends with a fold due. The model reads it at the
+    end of the conversation (the position it acts on) and folds before starting the next request."""
+    first, last = an.foldable[0], an.foldable[-1]
+    budget = int(cfg.get("budget_tokens") or 0)
+    bid = an.next_id
+    archive_rel = f"{FOLDS_DIRNAME}/{bid}.md"
+    return (
+        f"[fold] REQUIRED NOW — do this before anything else. Your context holds ~{fmt_k(an.foldable_tokens)} tokens of "
+        f"finished turns (transcript items {first}–{last}) that are over the fold budget ({fmt_k(budget)}) and must be "
+        f"folded. Your very next tool call must be exactly this bash command (one call):\n"
+        f"\n"
+        f"fh-fold apply <<'FOLDDIGEST'\n"
+        f"<{_span_spec(first, last)}>\n"
+        f"FOLDDIGEST\n"
+        f"\n"
+        f"fh-fold first archives those items to {archive_rel} (line-numbered plain text, searchable with grep and "
+        f"readable with sed) and then replaces them in the transcript with your digest as block {bid} — nothing is "
+        f"lost. Keep paths, ids, numbers and names verbatim; never send an empty digest. After its receipt, carry on "
+        f"with the user's request.{_merge_hint(an, cfg, bid)}"
+    )
+
+
+def gate_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], state: dict[str, Any]) -> str:
+    """The pre_bash refusal: short enough for the harness's 1000-char hook reason. It is the tool result the model
+    reads right after its blocked command, the position it acts on."""
+    first, last = an.foldable[0], an.foldable[-1]
+    bid = an.next_id
+    return (
+        f"context fold due: your command was NOT run. ~{fmt_k(an.foldable_tokens)} tokens of finished turns "
+        f"(transcript items {first}–{last}) are over the fold budget and must be folded first. Your very next tool "
+        f"call must be this bash command (one call):\n"
+        f"\n"
+        f"fh-fold apply <<'FOLDDIGEST'\n"
+        f"<{_span_spec(first, last)}>\n"
+        f"FOLDDIGEST\n"
+        f"\n"
+        f"fh-fold archives those items to {FOLDS_DIRNAME}/{bid}.md (searchable) and replaces them with your digest as "
+        f"block {bid}. After its receipt, re-run the blocked command."
+    )
+
+
+def merge_due(an: Analysis, cfg: dict[str, Any]) -> list[str] | None:
+    """The block ids to merge when the digest stack is over its budget (all but the newest), else None."""
+    if not cfg.get("enabled", True):
+        return None
+    merge_at = int(cfg.get("merge_hint_tokens") or 0)
+    ids = [b for _, b in an.blocks if b]
+    if not merge_at or len(ids) < 3 or an.stack_tokens < merge_at:
+        return None
+    return ids[:-1]
+
+
+def _next_merge_id(an: Analysis) -> str:
+    nums = [int(b[1:]) for _, b in an.blocks if b.startswith("M")]
+    return f"M{(max(nums) + 1) if nums else 1:04d}"
+
+
+def _merge_spec(ids: Sequence[str]) -> str:
+    """'B0001-B0003' when ids are one contiguous run of the same letter, else an explicit list."""
+    nums = [int(i[1:]) for i in ids]
+    if len({i[0] for i in ids}) == 1 and nums == list(range(nums[0], nums[0] + len(ids))):
+        return f"{ids[0]}-{ids[-1]}"
+    return " ".join(ids)
+
+
+def merge_text(session_dir: Path, an: Analysis, cfg: dict[str, Any], ids: Sequence[str], *, blocked: bool) -> str:
+    """The merge directive: a pre_bash refusal (blocked) or an end-of-turn [fold] notice."""
+    mid = _next_merge_id(an)
+    archive_rel = f"{FOLDS_DIRNAME}/{mid}.md"
+    merge_at = fmt_k(int(cfg.get("merge_hint_tokens") or 0))
+    cmd = (
+        f"fh-fold merge {_merge_spec(list(ids))} <<'FOLDMERGE'\n"
+        f"<a digest of fold blocks {', '.join(ids)}: carry over every fact, decision, path, id, number and open "
+        f"thread; same format as a fold digest>\n"
+        "FOLDMERGE"
+    )
+    if blocked:
+        head = (f"context fold merge due: your command was NOT run. The digest stack is ~{fmt_k(an.stack_tokens)} "
+                f"tokens across {len(an.blocks)} blocks (over the {merge_at} merge budget) and must be compacted first. "
+                f"Your very next tool call must be this bash command (one call):\n\n")
+        tail = (f"fh-fold archives those digests to {archive_rel} and replaces them with your digest as block {mid}. "
+                f"After its receipt, re-run the blocked command.")
+    else:
+        head = (f"[fold] MERGE REQUIRED NOW — do this before anything else. The digest stack is ~{fmt_k(an.stack_tokens)} "
+                f"tokens across {len(an.blocks)} blocks (over the {merge_at} merge budget) and must be compacted. Your "
+                f"very next tool call must be this bash command (one call):\n\n")
+        tail = (f"fh-fold archives those digests to {archive_rel} and replaces them with your digest as block {mid} — "
+                f"nothing is lost. After its receipt, carry on with the user's request.")
+    return f"{head}{cmd}\n\n{tail}"
+
+
+FOLD_CMD_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\./)?fh-fold\b")
+
+
+def is_fold_command(command: str) -> bool:
+    """A command that may run even when a fold is due: fh-fold itself (it is what applies the fold)."""
+    return bool(FOLD_CMD_RE.match(command or ""))
+
+
+def gate_decision(session_dir: Path, command: str, *, cfg: dict[str, Any] | None = None) -> str | None:
+    """The pre_bash decision: the refusal text when the command must be blocked (fold first, else merge), else None."""
+    session_dir = Path(session_dir)
+    cfg = cfg or load_config(session_dir)
+    if not cfg.get("enabled", True) or disabled(session_dir) or is_fold_command(command):
+        return None
+    path = transcript_path(session_dir)
+    budget = int(cfg.get("budget_tokens") or 0)
+    merge_at = int(cfg.get("merge_hint_tokens") or 0) or 10 ** 9
+    try:
+        if path.stat().st_size < min(budget, merge_at) * float(cfg.get("chars_per_token") or 4.0):
+            return None                      # far too small to be over either budget: no need to parse it
+    except OSError:
+        return None
+    try:
+        _, items = load_transcript(path)
+    except (OSError, FoldError, ValueError):
+        return None
+    an = analyze(items, cfg)
+    fold_ready = an.cut is not None and bool(an.foldable) and an.foldable_tokens >= budget
+    merge_ids = None if fold_ready else merge_due(an, cfg)
+    if not fold_ready and not merge_ids:
+        return None
+    state = load_state(session_dir)
+    cap = int(cfg.get("gate_max_blocks") or 0)
+    if cap and int(state.get("gate_streak") or 0) >= cap:
+        state["gate_bypass"] = int(state.get("gate_bypass") or 0) + 1       # safety valve: never lock the model out
+        try:
+            save_state(session_dir, state)
+        except OSError:
+            pass
+        return None
+    state["gate_blocks"] = int(state.get("gate_blocks") or 0) + 1
+    state["gate_streak"] = int(state.get("gate_streak") or 0) + 1
+    state["last_gate_at"] = utcnow()
+    try:
+        save_state(session_dir, state)
+    except OSError:
+        pass
+    if fold_ready:
+        return gate_text(session_dir, an, cfg, state)
+    return merge_text(session_dir, an, cfg, merge_ids or [], blocked=True)
+
+
+def maybe_nudge(session_dir: Path, *, cfg: dict[str, Any] | None = None, event: str = "") -> str | None:
+    """post_turn / on_session_start: append one [fold] notice to transcript.json when a fold or merge is due."""
+    session_dir = Path(session_dir)
+    cfg = cfg or load_config(session_dir)
+    if disabled(session_dir):
+        return None
+    path = transcript_path(session_dir)
+    try:
+        _, items = load_transcript(path)
+    except (OSError, FoldError, ValueError):
+        return None
+    if not items:
+        return None
+    an = analyze(items, cfg)
+    state = load_state(session_dir)
+    fold_ready = an.cut is not None and bool(an.foldable) and an.foldable_tokens >= int(cfg.get("budget_tokens") or 0)
+    last = int(state.get("last_nudge_tokens") or 0)
+    fold_ready = fold_ready and (not last or an.foldable_tokens >= last * float(cfg.get("remind_growth") or 1.2))
+    mids = merge_due(an, cfg)
+    merge_ready = bool(mids) and state.get("last_merge_nudge") != ",".join(mids or [])
+    if fold_ready:
+        text = nudge_text(session_dir, an, cfg, state)
+        state["last_nudge_tokens"] = an.foldable_tokens
+    elif merge_ready:
+        text = merge_text(session_dir, an, cfg, mids or [], blocked=False)
+        state["last_merge_nudge"] = ",".join(mids or [])
+    else:
+        return None
+    write_transcript(path, list(items) + [{"role": "user", "content": text}])
+    state["nudges"] = int(state.get("nudges") or 0) + 1
+    state["last_nudge_at"] = utcnow()
+    state["last_nudge_event"] = event or None
+    save_state(session_dir, state)
+    return text
+
+
+# ---- status ------------------------------------------------------------------------------------------------------ #
+
+def status_data(session_dir: Path, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    session_dir = Path(session_dir)
+    cfg = cfg or load_config(session_dir)
+    _, items = load_transcript(transcript_path(session_dir))
+    an = analyze(items, cfg)
+    state = load_state(session_dir)
+    return {
+        "session": session_dir.name, "dir": session_dir.as_posix(), "enabled": bool(cfg.get("enabled", True)),
+        "disabled_marker": disabled(session_dir),
+        "items": an.n, "tokens_est": an.total_tokens, "chars": an.total_chars,
+        "cut": an.cut, "foldable_items": len(an.foldable), "foldable_span": list(an.span) if an.span else None,
+        "foldable_tokens_est": an.foldable_tokens, "foldable_chars": an.foldable_chars,
+        "kept_tokens_est": an.kept_tokens,
+        "blocks": [{"id": b, "index": i} for i, b in an.blocks], "stack_tokens_est": an.stack_tokens,
+        "merge_due": merge_due(an, cfg), "merge_hint_tokens": int(cfg.get("merge_hint_tokens") or 0),
+        "budget_tokens": int(cfg.get("budget_tokens") or 0), "nudge_due": nudge_due(an, cfg, state),
+        "next_block": an.next_id, "archive_dir": (session_dir / FOLDS_DIRNAME).as_posix(), "state": state,
+        "config": cfg,
+    }
+
+
+def status_text(session_dir: Path, cfg: dict[str, Any] | None = None) -> str:
+    d = status_data(session_dir, cfg)
+    out = [f"context-fold · session {d['session']} · " + ("enabled" if d["enabled"] else "switch OFF in config")
+           + (" · MUTED for this session (folds/DISABLED)" if d["disabled_marker"] else "")]
+    out.append(f"transcript: {d['items']} items · {d['chars']:,} chars ≈ {fmt_k(d['tokens_est'])} tokens est.")
+    if d["cut"] is None:
+        out.append("foldable span: none (no user request in the transcript yet)")
+    elif not d["foldable_items"]:
+        out.append("foldable span: empty (everything before the current request is already fold blocks)")
+    else:
+        a, b = d["foldable_span"]
+        due = "DUE — fold now" if d["nudge_due"] else ("over budget" if d["foldable_tokens_est"] >= d["budget_tokens"]
+                                                     else "not due")
+        out.append(f"foldable span: items {a}–{b} · ~{fmt_k(d['foldable_tokens_est'])} tokens est. "
+                   f"(budget {fmt_k(d['budget_tokens'])}; {due})")
+    out.append(f"kept raw: items {d['cut'] if d['cut'] is not None else '-'}–{d['items'] - 1} (the current exchange) · "
+               f"~{fmt_k(d['kept_tokens_est'])} tokens est.")
+    if d["blocks"]:
+        line = ("blocks: " + ", ".join(f"{b['id']}@item{b['index']}" for b in d["blocks"])
+                + f" · stack ~{fmt_k(d['stack_tokens_est'])} tokens")
+        if d["merge_due"]:
+            line += (f" · MERGE DUE (budget {fmt_k(d['merge_hint_tokens'])}): fh-fold merge {_merge_spec(d['merge_due'])}")
+        out.append(line)
+    else:
+        out.append("blocks: none")
+    out.append(f"next block: {d['next_block']} · archive dir: {d['archive_dir']}")
+    out.append(f"nudges so far: {d['state'].get('nudges', 0)} · folds: {len(d['state'].get('folds') or [])} · "
+               f"merges: {len(d['state'].get('merges') or [])} · gate blocks: {d['state'].get('gate_blocks', 0)}"
+               + (f" · gate bypasses: {d['state']['gate_bypass']}" if d["state"].get("gate_bypass") else ""))
+    return "\n".join(out)
